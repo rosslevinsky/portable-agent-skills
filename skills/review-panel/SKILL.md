@@ -113,7 +113,7 @@ somebody changing them, and no step of a run sends you there.
    you write the job in. To review one change rather than a tree, the driver's `pr-job`
    command writes the job from the base and head commits (`references/job.md`, PR mode).
    That job is set for speed: callers in `support`, no coverage round, no code run
-   (`execution: false`) and duplicates merged by the engine (`grouping: "code"`). It
+   (`execution: false`) and no merge round (`grouping: "code"`). It
    also runs only with `--untrusted` unless `pr-job` was given `--trusted`. Each setting
    gives up a check, so a whole-tree sweep sets them only if it can do without missing-test
    findings, reproduced verdicts and a model merging near-duplicates. Such a job plans no

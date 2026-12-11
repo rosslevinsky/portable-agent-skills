@@ -29709,38 +29709,29 @@ def _code_cand(cid, file="a.py", start=10, end=12, failure="x is None", quote="x
             "raised_by": [{"kind": kind, "quote": quote, "consequence": consequence}]}
 
 
-class GroupingByCodeMergesOnlyExactDuplicates(unittest.TestCase):
-    """Nearness is never a reason to merge: code merges the same claim at overlapping lines
-    in one file, and only links overlapping claims that differ."""
+class GroupingByCodeMergesNothing(unittest.TestCase):
+    """Under code grouping every candidate is its own site: comparing claim text cannot tell
+    two defects that differ by one operator apart, so the engine merges none, and only links
+    candidates whose lines overlap."""
 
-    def test_the_same_failure_in_other_words_case_merges(self):
-        a = _code_cand("cand-001", failure="X is None!")
-        b = _code_cand("cand-002", start=11, end=14, failure="x  is none")
-        self.assertTrue(review_panel.same_claim(a, b))
-        self.assertEqual(review_panel.code_groups([a, b]),
-                         {("area-01", "defect"): [["cand-001", "cand-002"]]})
-
-    def test_the_same_quote_and_consequence_merges(self):
-        a = _code_cand("cand-001", failure="one telling")
-        b = _code_cand("cand-002", failure="another telling")
-        self.assertTrue(review_panel.same_claim(a, b))
-
-    def test_the_same_quote_with_a_different_consequence_does_not_merge(self):
-        a = _code_cand("cand-001", failure="one telling")
-        b = _code_cand("cand-002", failure="another telling", consequence="it leaks")
-        self.assertFalse(review_panel.same_claim(a, b))
-
-    def test_nearby_lines_with_different_claims_stay_apart(self):
-        a = _code_cand("cand-001", failure="x is None", quote="x = f()")
-        b = _code_cand("cand-002", start=12, end=13, failure="y overflows", quote="y += 1")
+    def test_claims_differing_only_by_an_operator_stay_two_groups(self):
+        a = _code_cand("cand-001", failure="x < 0 is wrong", quote="if x < 0:")
+        b = _code_cand("cand-002", start=11, end=12, failure="x > 0 is wrong",
+                       quote="if x > 0:")
         self.assertEqual(review_panel.code_groups([a, b]),
                          {("area-01", "defect"): [["cand-001"], ["cand-002"]]})
         self.assertEqual(review_panel.linked_count([a, b]), 2)
 
-    def test_the_same_claim_without_overlap_or_in_another_file_does_not_merge(self):
+    def test_even_the_same_words_at_the_same_lines_stay_apart(self):
+        a = _code_cand("cand-001", failure="X is None!")
+        b = _code_cand("cand-002", failure="x  is none")
+        self.assertEqual(review_panel.code_groups([a, b]),
+                         {("area-01", "defect"): [["cand-001"], ["cand-002"]]})
+
+    def test_candidates_that_do_not_overlap_are_not_linked(self):
         a = _code_cand("cand-001")
-        self.assertFalse(review_panel.same_claim(a, _code_cand("cand-002", start=40, end=41)))
-        self.assertFalse(review_panel.same_claim(a, _code_cand("cand-003", file="b.py")))
+        self.assertEqual(review_panel.linked_count(
+            [a, _code_cand("cand-002", start=40, end=41), _code_cand("cand-003", file="b.py")]), 0)
 
     def test_a_gap_and_a_defect_are_never_grouped_together(self):
         a = _code_cand("cand-001")
@@ -29748,17 +29739,6 @@ class GroupingByCodeMergesOnlyExactDuplicates(unittest.TestCase):
         groups = review_panel.code_groups([a, b])
         self.assertEqual(groups[("area-01", "defect")], [["cand-001"]])
         self.assertEqual(groups[("area-01", "coverage")], [["cand-002"]])
-
-    def test_duplicates_do_not_chain(self):
-        """A matches B by failure text and B matches C by quote and consequence; A and C
-        differ, so C stays apart rather than joining through B."""
-        a = _code_cand("cand-001", failure="same words", quote="q1", consequence="c1")
-        b = _code_cand("cand-002", failure="same words", quote="q2", consequence="c2")
-        c = _code_cand("cand-003", failure="other words", quote="q2", consequence="c2")
-        self.assertTrue(review_panel.same_claim(b, c))
-        self.assertFalse(review_panel.same_claim(a, c))
-        self.assertEqual(review_panel.code_groups([a, b, c])[("area-01", "defect")],
-                         [["cand-001", "cand-002"], ["cand-003"]])
 
     def test_links_are_pairwise_and_not_transitive(self):
         a = _code_cand("cand-001", start=1, end=5, failure="a")
@@ -29790,17 +29770,27 @@ class GroupingByCodeMergesOnlyExactDuplicates(unittest.TestCase):
         code = review_panel.code_groups([a, b, c])
         clustering = review_panel.build_clusters([a, b, c], [], [], code)
         self.assertEqual([s.members for s in clustering.clusters],
-                         [("cand-001", "cand-002"), ("cand-003",)])
+                         [("cand-001",), ("cand-002",), ("cand-003",)])
         self.assertEqual(clustering.ungrouped, ())
         records = review_panel._clustering_records([a, b, c], clustering, [])
         self.assertEqual([r["state"] for r in records], [review_panel.UNIT_COMPLETE])
-        self.assertIn("1 duplicate merged", records[0]["summary"])
+        self.assertIn("each candidate is its own site; 2 candidates linked",
+                      records[0]["summary"])
 
     def test_a_code_record_that_drops_a_candidate_is_refused(self):
         a, b = _code_cand("cand-001"), _code_cand("cand-002", start=50, end=51)
         with self.assertRaises(review_panel.RunDirError):
             review_panel.build_clusters([a, b], [], [],
                                         {("area-01", "defect"): [["cand-001"]]})
+
+    def test_a_saved_code_record_that_merges_candidates_is_refused(self):
+        """A run grouped by an earlier release may hold a text merge of two defects; it
+        must be clustered again, not rendered as one site."""
+        a = _code_cand("cand-001", failure="x < 0 is wrong")
+        b = _code_cand("cand-002", failure="x > 0 is wrong")
+        with self.assertRaisesRegex(review_panel.RunDirError, "cluster <rundir> --redo"):
+            review_panel.build_clusters([a, b], [], [],
+                                        {("area-01", "defect"): [["cand-001", "cand-002"]]})
 
 
 if __name__ == "__main__":

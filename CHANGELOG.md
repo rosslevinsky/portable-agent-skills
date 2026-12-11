@@ -8,6 +8,21 @@ Versions use [Calendar Versioning](https://calver.org/) in the form
 A MICRO bump in the same month indicates a follow-up release; a new month
 starts from `.0` again.
 
+## [2026.12.1] - 2026-12-11
+
+### Fixed
+
+- **`/review-panel` no longer merges findings by their text under `grouping: "code"`.**
+  It compared findings with case, punctuation and operators removed, so two different
+  defects at overlapping lines, such as "x < 0 is wrong" and "x > 0 is wrong", became one
+  and the report lost one of them. Each finding now stays its own site unless a clusterer
+  groups it, and the job still runs no merge round. This is the grouping `pr-job` writes.
+  Findings with the same text at overlapping lines now count toward the 8 overlapping
+  findings that bring in a clusterer. A run grouped by 2026.12.0 may hold such a merge: if
+  a saved group holds several findings, a later stage refuses the run. A report 2026.12.0
+  already wrote is not checked. To fix either, run `review_panel.py cluster <rundir> --redo`
+  and the stages after it.
+
 ## [2026.12.0] - 2026-12-11
 
 ### Added
@@ -1172,6 +1187,7 @@ release](README.md#installing-a-previous-release) to return to it.
 
 Initial release.
 
+[2026.12.1]: https://github.com/rosslevinsky/portable-agent-skills/releases/tag/v2026.12.1
 [2026.12.0]: https://github.com/rosslevinsky/portable-agent-skills/releases/tag/v2026.12.0
 [2026.11.1]: https://github.com/rosslevinsky/portable-agent-skills/releases/tag/v2026.11.1
 [2026.11.0]: https://github.com/rosslevinsky/portable-agent-skills/releases/tag/v2026.11.0
