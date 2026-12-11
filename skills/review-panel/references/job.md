@@ -117,7 +117,7 @@ does not guess, so skipping the file is not self-documenting.
 | `test_patches` | Optional. `{"mode": "on", "min_severity": "major"}` — any of `blocker`, `major`, `minor`, `nit`, and `nit` means every defect — or `{"mode": "off"}`. Absent is off. |
 | `support` | Optional. A non-empty list of paths and prefixes copied into the snapshot beside the review and read by no reader. |
 | `execution` | Optional. `false` runs no code from the reviewed tree: no capability probe, every verdict a reading, every unit on its lane's read-only command. Absent, code may run. |
-| `grouping` | Optional. `"code"` has the engine merge only exact duplicates and run no merge round; `"model"`, or absent, runs the clusterer, merger and merge checker. |
+| `grouping` | Optional. `"code"` keeps each finding as its own site and runs no merge round; `"model"`, or absent, runs the clusterer, merger and merge checker. |
 | `untrusted` | Optional. `true` lets the job run only with `run --untrusted` (`references/dispatch.md`); `plan` refuses it otherwise. Absent or `false`, the run's flag decides. |
 
 Each area: `name` (distinct, and distinct ignoring case); `paths`; optionally `also_read`;
@@ -170,14 +170,12 @@ the snapshot is made, and the verification batches run side by side within the s
 nobody should run, use untrusted mode instead (`references/dispatch.md`): this key does not
 confine the workers' tools.
 
-**`grouping`.** With `"code"`, the engine forms sites itself. Two candidates merge only when
-they name the same file over overlapping lines and make the same claim: the same failure
-text, or the same quoted lines and the same consequence, each compared as lower-case words.
-Nothing weaker merges, because nearness is never a reason (`clusterer.md`). Overlapping
-candidates with different claims stay separate defects, and the report shows each with the
-others it overlaps under "May be the same defect as". The links are pairwise: A beside B and
-B beside C does not put A beside C. A clusterer still runs for an area where at least 8 of
-the candidates no verifier refuted overlap another with a different claim. No merger runs,
+**`grouping`.** With `"code"`, the engine forms sites itself and merges no two candidates.
+Matching their text is not safe: "x < 0 is wrong" and "x > 0 is wrong" differ by one
+character and are two defects. Overlapping candidates stay separate defects, and the report
+shows each with the others it overlaps under "May be the same defect as". The links are
+pairwise: A beside B and B beside C does not put A beside C. A clusterer still runs for an
+area where at least 8 of the candidates no verifier refuted overlap another. No merger runs,
 so no merge checker does either: a defect is never grouped across places. A duplicate costs
 a reader a few seconds; a wrong merge loses a defect.
 

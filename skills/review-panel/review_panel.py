@@ -7982,11 +7982,18 @@ def build_clusters(candidates: Sequence[dict], units: Sequence[dict],
                 raise RunDirError(
                     f"{CODE_CLUSTERS_FILE_NAME} does not hold {area}{suffix}'s candidates "
                     f"each exactly once; it is not the engine's")
+            # The engine writes every candidate as its own group. A group of several is from
+            # an earlier release that merged findings by their text and could join two
+            # defects, so it is refused rather than rendered as one site.
+            if any(len(g) > 1 for g in groups):
+                raise RunDirError(
+                    f"{CODE_CLUSTERS_FILE_NAME} merges candidates in {area}{suffix}, which "
+                    f"this release never does; run `cluster <rundir> --redo` and the stages "
+                    f"after it")
             rows += [(area, g, consequence_of[g[0]], None, True, question) for g in groups]
-            merged = sum(len(g) - 1 for g in groups)
             linked = linked_count(by_area[lane])
             by_code.append((area, question, CODE_GROUPED_SUMMARY.format(
-                merged=_plural(merged, "duplicate"), linked=_plural(linked, "candidate"))))
+                linked=_plural(linked, "candidate"))))
             continue
         if not listed:
             ungrouped.append(Ungrouped(
@@ -8028,25 +8035,18 @@ def build_clusters(candidates: Sequence[dict], units: Sequence[dict],
 # --------------------------------------------------------------------------- #
 # grouping by code — exact duplicates merge, overlapping claims are only linked
 # --------------------------------------------------------------------------- #
-# Where the job sets `grouping: "code"`, the engine forms sites itself and a clusterer runs
-# only for an area dense with overlapping claims. The rule is narrow on purpose: nearness is
-# never a reason to merge (references/clusterer.md), because two findings a few lines apart
-# are often two defects, and a wrong merge deletes one of them from the report. A duplicate
-# costs a reader a few seconds.
+# Where the job sets `grouping: "code"`, the engine merges nothing: each candidate is its own
+# site, and a clusterer runs only for an area dense with overlapping claims. Comparing claim
+# text is not a safe merge rule: "x < 0" and "x > 0" differ only by an operator, and a wrong
+# merge deletes one defect from the report. A duplicate costs a reader a few seconds.
 CODE_CLUSTERS_FILE_NAME = "code-clusters.json"
 # An area's clusterer runs only where at least this many of its standing candidates overlap
-# another standing candidate with a different claim. Below it the engine keeps the
+# another standing candidate. Below it the engine keeps the
 # candidates apart and shows their overlap as links, which costs a reader little; a model is
 # worth its time only where enough different claims overlap to need their causes compared.
 CODE_CLUSTER_THRESHOLD = 8
-CODE_GROUPED_SUMMARY = ("Grouped by the engine, not a model: candidates merged only where "
-                        "they name the same file, overlapping lines and the same claim; "
-                        "{merged} merged, {linked} linked as possibly the same defect.")
-
-
-def _claim_text(text: str | None) -> str:
-    """A claim compared as words: case, punctuation and spacing do not make two claims."""
-    return " ".join(re.sub(r"[^\w]+", " ", (text or "").lower()).split())
+CODE_GROUPED_SUMMARY = ("Grouped by the engine, not a model: each candidate is its own site; "
+                        "{linked} linked as possibly the same defect.")
 
 
 def _overlap(a: dict, b: dict) -> bool:
@@ -8054,47 +8054,21 @@ def _overlap(a: dict, b: dict) -> bool:
             and b["line_start"] <= a["line_end"])
 
 
-def same_claim(a: dict, b: dict) -> bool:
-    """Whether ``a`` and ``b`` are exact duplicates: one file, overlapping lines, and either
-    the same failure as words or the same quoted lines with the same consequence. Nothing
-    weaker merges."""
-    if not _overlap(a, b):
-        return False
-    if _claim_text(a["failure"]) and _claim_text(a["failure"]) == _claim_text(b["failure"]):
-        return True
-    ra, rb = a["raised_by"][0], b["raised_by"][0]
-    quote_a, quote_b = _claim_text(ra.get("quote")), _claim_text(rb.get("quote"))
-    return (bool(quote_a) and quote_a == quote_b
-            and _claim_text(ra["consequence"]) == _claim_text(rb["consequence"]))
-
-
 def code_groups(candidates: Sequence[dict]) -> dict[tuple[str, str], list[list[str]]]:
-    """Each (area, question)'s candidates as groups of exact duplicates, each group sorted,
-    singletons included, so every candidate is in exactly one group."""
-    keyed: dict[tuple[str, str], list[dict]] = {}
+    """Each (area, question)'s candidates, each one its own group, so every candidate is in
+    exactly one group and none is merged into another."""
+    keyed: dict[tuple[str, str], list[str]] = {}
     for cand in candidates:
-        keyed.setdefault((cand["area"], asks_of(cand)), []).append(cand)
-    out: dict[tuple[str, str], list[list[str]]] = {}
-    for lane, held in keyed.items():
-        # Each candidate joins the first group whose every member it duplicates, never one
-        # it reaches through a chain: A same as B and B same as C does not make A same as C.
-        groups: list[list[dict]] = []
-        for cand in sorted(held, key=lambda c: c["id"]):
-            home = next((g for g in groups if all(same_claim(cand, m) for m in g)), None)
-            if home is None:
-                groups.append([cand])
-            else:
-                home.append(cand)
-        out[lane] = sorted(sorted(c["id"] for c in g) for g in groups)
-    return out
+        keyed.setdefault((cand["area"], asks_of(cand)), []).append(cand["id"])
+    return {lane: [[cid] for cid in sorted(ids)] for lane, ids in keyed.items()}
 
 
 def linked_count(candidates: Sequence[dict]) -> int:
-    """How many of ``candidates`` overlap another of them with a different claim."""
+    """How many of ``candidates`` overlap another of them."""
     linked: set[str] = set()
     for i, a in enumerate(candidates):
         for b in candidates[i + 1:]:
-            if _overlap(a, b) and not same_claim(a, b):
+            if _overlap(a, b):
                 linked |= {a["id"], b["id"]}
     return len(linked)
 
@@ -11917,8 +11891,8 @@ FIX_LABEL = "Fix."
 TEST_FIRST_LABEL = "Test that should fail first."
 RELATED_LABEL = "Related."
 MAY_BE_SAME_LABEL = "May be the same defect as:"
-MAY_BE_SAME_NOTE = ("overlapping lines in the same file with a different claim; the engine "
-                    "kept them apart rather than risk merging two defects into one")
+MAY_BE_SAME_NOTE = ("overlapping lines in the same file; the engine kept them apart "
+                    "rather than risk merging two defects into one")
 # What the synthesis round said is particular to one site of a defect of several.
 SITE_NOTE_LABEL = "At this site."
 # The fourth prose part, and the only one an UNRESOLVED defect has that an established one
