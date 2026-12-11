@@ -9,7 +9,7 @@ A collection of portable, cross-runtime agent skills for [Claude Code](https://d
 
 AI coding agents benefit from reusable, well-shaped workflows — "write a failing test first, then implement," "audit this codebase for security issues," "break a large task into committable phases." This repository packages those workflows as plain-markdown `SKILL.md` files that both **Claude Code** (Anthropic) and **Codex CLI** (OpenAI) can invoke, with equivalent behavior enforced by an automated portability contract.
 
-One install command copies 20 skills to where both runtimes look for them. CI enforces a
+One install command copies 18 skills to where both runtimes look for them. CI enforces a
 contract that forbids runtime-specific tool names, requires a fallback wherever a skill depends
 on a companion skill, and flags private paths before they ship.
 
@@ -100,45 +100,13 @@ Two of the skills the gate calls also stand on their own — **`/web-verify`** a
 **`/diff-review`** — and **`/demo-video`** takes over once the feature is finished. All three
 are described below.
 
-### Generations: the current suite and `-v1`
+### Plans from the earlier suite
 
-The three planning skills above are the **current** suite. The generation they replaced
-ships alongside them as **`/plan-init-v1`**, **`/plan-phase-v1`** and **`/plan-run-v1`**, on
-open-ended **bugfix-only** support — no removal date, and no new features backported.
-
-**Start new work with `/plan-init`.** Use a `-v1` skill only to finish a plan already
-started under it.
-
-**What the current suite changed:**
-
-| | `-v1` | current |
-|---|---|---|
-| Plan marker | none | `plan.md` carries a `Format: v2` row and a `Suite` row |
-| Status rows in the plan | `Phase` / `State` / `Blocker` / `Last updated`, written once and then left — live status is in `phases.md` | none; nothing edits `plan.md` after it is written, and drift is recorded separately |
-| Execution tracker | `phases.md` | `execution.md`, one checkbox per phase linking that phase's document |
-| Phase document | Goal / Entry Criteria / Tasks / Tests / Verification / Exit Criteria / Commit | Goal / Work / Tests / Verification / Gate / Evidence — Work, Tests and Gate are checkboxes; Verification is the commands to run, Evidence a short record filled in afterwards |
-| Who reviews a phase | the agent reviews its own work, `cyw` looping until a pass finds zero issues | the same self-review cut to a single `cyw` pass — deliberately lighter — **and** `diff-review`, a second reviewer that judges the diff on the code alone |
-| Test cadence | the original, heavier gate | filtered tests while iterating, the phase's scoped tests once, the full suite only at a reconciling or final phase |
-| Commits | one per phase, skipped when the phase stages nothing | the same, plus one extra permitted for a CI fix, which goes through the gate like any other change |
-| UI work | no special handling | `plan-init` adds a visual-verification success criterion, and a UI phase gets a spec item plus a visual-verification gate box that runs `web-verify` |
-| Where a phase runs | in the one conversation | may be handed to a fresh worker per phase, so context does not pile up across phases |
-| At the end of the run | — | `plan-run` writes an `as-built.md` recording where the work departed from the plan — for a non-trivial plan only (three or more phases, or any plan with independent phases) |
-
-The row that matters most is the review one. Under `-v1` a phase is committed once the
-agent has checked its own work, and nobody else has. The current suite adds a second
-reviewer, and how independent that reviewer is depends on the host. A different model is
-best — another runtime, or your own on a backend running another model — and a fresh
-sub-agent in the same runtime is next. Where neither can be started, the same
-context re-reads the diff from scratch with the rationale set aside. Only the last of those
-has seen the reasoning behind the code. Coverage is the same either way; the strength of the
-second opinion is not.
-
-**The two suites cannot collide,** because each acts only on its own tracker: the current
-suite acts only on a plan whose `plan.md` carries the `Format: v2` marker, and reads and
-writes `execution.md`; the `-v1` suite only ever touches `phases.md`, and refuses a
-`Format: v2` plan by pointing you at the current suite. Both trackers are checkbox lists —
-the **filename** is what separates them, and it is checked by name rather than inferred
-from a file's contents.
+The suite before this one wrote a plan with no `Format: v2` row and tracked it in
+`phases.md`. Its skills, `plan-init-v1`, `plan-phase-v1` and `plan-run-v1`, have been
+removed. Running `install.py` again deletes the copies it installed. `/plan-phase` and
+`/plan-run` refuse a plan without the `Format: v2` row rather than guess at its tracker.
+To carry one on, write a new plan from its goal with `/plan-init`.
 
 ### `/plan-duel <task>` — two models write the plan
 
@@ -206,6 +174,10 @@ runs in either direction (Claude-driven or Codex-driven):
   reviewer reads the same diff; only the strength of the second opinion varies with what the
   host offers.
 
+For code you did not write, pass `--untrusted`. The reviewer can then only read the change,
+in the same way as an untrusted `/review-panel` run, and nothing from the reviewed tree runs.
+It reviews committed changes only, so commit a patch before you review it this way.
+
 Either way, only **blocker/major** findings block a commit; style nits are recorded as non-blocking
 follow-ups. Turn the cross-model step off for a run with `/plan-run --no-cross-review`.
 
@@ -230,8 +202,9 @@ things.
 **Nobody checks their own finding.** Every finding goes to an agent that did **not** raise it,
 which settles the claim by *running* it in a separate copy of the tree rather than by arguing
 about it, and reports the command, the exit status and the output. A claim nothing can run is
-judged by reading the code instead, and says which of the two it was; a run that only searched
-the source is labeled as that rather than as a run of your code. When its two lanes run
+judged by reading the code instead, and so is every claim in a review that runs no code. The
+report says which of the two it was, and labels a run that only searched the source as a
+search, not as a run of your code. When its two lanes run
 different models — both runtimes, or one runtime running two models — the agent that checks a
 finding runs on the other model.
 
@@ -274,12 +247,76 @@ the files under review, list them under `support`: they are copied in for the te
 against, and nobody reviews them. Without `test_patches`, the default, a review asks for no
 test conventions and writes no test patches.
 
+**It can review one pull request instead of a whole tree.** Give it the pull request's base and
+head commits. It reviews the files the change touched. By default, up to 20 files that mention
+a changed function or class by name are copied in for the readers to look at, but nobody is
+assigned to review them. Short or common names are not searched, so check the scope file the
+job writes to see which callers were found. This mode is set up to be fast. It runs no
+build, test or reproduction, so it checks each finding by reading the code instead of running it. It skips the
+round that looks for missing tests. It groups repeated findings without a separate merge step.
+You can turn each of these back on. Running code also needs `--trusted`, described below.
+
+**A pull request review treats the code as untrusted.** A pull request is usually someone
+else's code, and an agent started in its checkout can run hooks or load settings that the
+change carries. So by default the review runs in untrusted mode. Claude agents can only read
+and search files. They load no settings file and no connectors, and every hook is off, except
+what your organization's managed settings impose, which no option can remove. Codex
+runs in its own sandbox, which lets it read only the copy it is given, with no writes and no
+network. If this machine cannot hold Codex to that, Claude takes its place and the report says
+so. To review your own branch outside untrusted mode, pass `pr-job --trusted`. That changes
+only this setting: the speed settings above stay as they are. You can also run any review in
+untrusted mode with `--untrusted`.
+
+The review has two groups of agents, called lanes, and each lane runs four agents at a time by
+default, so up to eight run at once. Lower the number per lane (`slots`) if your account's
+rate limit is tight.
+
 It never edits your tree. It needs Python 3.10+ for its bundled engine and the `diff-review`
 skill installed beside it. It is not a cheap run: two readers per area, plus a check for every
 finding. Use it before publishing something, not at every commit.
 
 It does not replace `/diff-review` or `/security-review-codebase`. `/diff-review` is limited to a change set, and `/security-review-codebase` sweeps a whole tree for vulnerabilities; this one
 reads whatever you point it at, for whatever problem you state.
+
+### `/boss` — one session that coordinates the others
+
+Use it when you run several Claude Code sessions on one machine, each in its own tmux tab,
+and lose track of which tab is doing what. The boss is one more session, in its own tab. It
+surveys the other tabs, settles which tab owns each piece of work, passes your decisions to
+the tab that owns the work, reports a session that looks hung, and closes a tab by handoff.
+It does no project work itself. It needs Claude Code in tmux on Linux or macOS, and
+Python 3.
+
+**Start it with its role file**, in a tab of its own:
+
+```bash
+claude -n boss --append-system-prompt-file ~/.claude/skills/boss/role.md
+```
+
+That is the default install folder; if you installed the skills elsewhere, use your copy of
+`boss/role.md`. Then type `/boss`. `-n boss` is the name the other sessions use to message
+it.
+
+**Why the flag matters.** The role file tells the session it is the boss. Loaded with
+`--append-system-prompt-file`, it becomes part of the system prompt, and the system prompt
+survives `/clear` and compaction. A role given in a chat message, or by the skill alone, is
+gone after the next `/clear`. Resuming needs the same flag:
+`claude --resume <id> --append-system-prompt-file <the same file>`. A session resumed
+without it keeps its role only until its next `/clear` or compaction. So if a tool brings
+your tmux tabs back after a reboot, it must resume the boss with this flag too. `/boss`
+checks at the start and tells you when the role is missing.
+
+**Its files**, all in `~/.claude/boss/`:
+
+| File | What it holds | Written by |
+|---|---|---|
+| `state.md` | the current picture: each tab, what it owns, what it waits on | the boss session, in full each time |
+| `decisions.jsonl` | every decision: who it went to, and when it was sent, acknowledged and shown done | `boss.py log`, append-only |
+| `snapshot.json` | each tab's session ID, folder and role file | `boss.py snapshot` |
+| `hangs.json` | sessions marked busy whose transcript has not changed for 30 minutes | `boss.py hangcheck` |
+
+A new boss session picks up from these files, not from any conversation, so you can
+`/clear` it or start it again at any time. Uninstalling the pack leaves the folder in place.
 
 ### The rest of the pack
 
@@ -354,9 +391,7 @@ runtimes.
 | `web-verify` | Screenshots a running web UI and inspects the images against anchored assertions. After changing UI; needs an existing Playwright setup | Degraded |
 | `demo-video` | Records a guided-tour walkthrough of a finished feature with timed subtitles. When the feature is done and you want to show it | Degraded |
 | `extract-hooks` | Moves non-UI logic out of `.tsx` components into custom hooks. React and TypeScript only | Full |
-| `plan-init-v1` | Superseded: writes a v1 plan (bugfix-only support) | Full |
-| `plan-phase-v1` | Superseded: breaks a v1 plan into phases plus `phases.md` (bugfix-only) | Full |
-| `plan-run-v1` | Superseded: executes a `phases.md`-driven plan (bugfix-only). Only to finish a plan already started under v1 | Full |
+| `boss` | Coordinates the other Claude Code sessions on one machine, one per tmux tab: surveys them, settles who owns what, keeps a state file and a decision log, and reports sessions that look hung. Its role is a file loaded at launch. Claude Code in tmux on Linux or macOS only | Runtime-limited |
 
 Not sure which of the review skills you want? Read [`REVIEWS.md`](REVIEWS.md).
 
@@ -796,7 +831,7 @@ and anything else in `~/.portable-agent-skills` are left in place.
 python3 install.py
 ```
 
-Installing 20 skills is a copy of about 80,000 words, fast enough to run after every edit.
+Installing 18 skills is a copy of about 80,000 words, fast enough to run after every edit.
 The runtimes read the installed copy, not this checkout, so an edit here changes nothing
 until it is reinstalled.
 
@@ -826,7 +861,6 @@ The workflow for skill authors who iterate this way:
    from validate_cross_runtime import measure_skill_words; \
    print(measure_skill_words(Path('skills/<name>')))"
    ```
-   The `-v1` skills carry no budget.
 4. Run the gate in this repo:
    ```bash
    python3 scripts/validate_cross_runtime.py skills/

@@ -9846,12 +9846,13 @@ class NothingIsWrittenIntoTheAuditedTree(_ReportCase):
         Asserted over every invocation rather than the ones known today, because a new
         subcommand adds call sites, and one that forgot the flags would be invisible.
         """
-        seen = []
+        seen, envs = [], []
         real = subprocess.run
 
         def recording_run(argv, *rest, **kw):
             if argv and str(argv[0]).split("/")[-1].split(".")[0] == "git":
                 seen.append(list(argv))
+                envs.append(kw.get("env"))
             return real(argv, *rest, **kw)
 
         self.make_repo()
@@ -9871,6 +9872,14 @@ class NothingIsWrittenIntoTheAuditedTree(_ReportCase):
                 head = argv[:argv.index("-C")] if "-C" in argv else argv
                 self.assertIn("gc.auto=0", head, argv)
                 self.assertIn("maintenance.auto=false", head, argv)
+                # And none may start a program the repository's own config names.
+                for flag in ("core.fsmonitor=false", "log.showSignature=false",
+                             "protocol.allow=never"):
+                    self.assertIn(flag, head, argv)
+        # A per-protocol allow in the repository's config outranks `protocol.allow=never`;
+        # only the environment variable refuses every transport.
+        for env in envs:
+            self.assertEqual((env or {}).get("GIT_ALLOW_PROTOCOL"), "none")
 
     def test_a_full_stub_run_leaves_a_dirty_tree_byte_identical(self):
         self.make_repo()
@@ -16919,6 +16928,7 @@ class TheReportSaysWhatJobItAnswers(_ReportCase):
         self.assertIn("refuses one that already holds a run", block)
         # What it cannot supply, said rather than implied.
         self.assertIn("was never in the run directory", block)
+        self.assertNotIn("--untrusted", block)
         self.assertIn("tree sha256", block)
         # Its own part, and not a continuation of the bullet above it. The page conversion
         # closes a bullet list on a heading or a margin fence and on nothing else, so written
@@ -16927,6 +16937,30 @@ class TheReportSaysWhatJobItAnswers(_ReportCase):
         page = (self.rundir / "report.html").read_text(encoding="utf-8")
         self.assertIn(f"<h4>{review_panel.RERUN_HEADING}</h4>", page)
         self.assertNotIn(f"<br><strong>{review_panel.RERUN_HEADING}", page)
+
+
+    def test_a_job_that_runs_only_untrusted_is_rerun_with_the_flag(self):
+        """Printed without it, the command is one plan refuses."""
+        lines = "".join(review_panel._rerun_instructions(
+            dict(copy.deepcopy(FILE_JOB), untrusted=True), "", True))
+        self.assertIn("--untrusted \\", lines)
+        self.assertIn("makes `--untrusted` required", lines)
+
+    def test_a_run_planned_untrusted_by_the_flag_alone_is_rerun_with_it(self):
+        """The flag lives in the run's record, not the job, so a recipe read off the job alone
+        would review the same untrusted tree in trusted mode."""
+        self.run_all()
+        self.assertNotIn("--untrusted", self.block())
+        path = self.rundir / review_panel.RUN_FORMAT_FILE_NAME
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc[review_panel.UNTRUSTED_KEY] = True
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        proc = _run("report", str(self.rundir), "--rerender")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        block = self.block()
+        self.assertIn("--untrusted \\", block)
+        self.assertIn("makes `--untrusted` required", block)
+        self.assertRegex(block, r'"untrusted": true')
 
     def test_a_named_section_in_the_prose_is_a_link_on_the_page(self):
         """"in the appendix" is an instruction to go and find it. The page knows every
@@ -29451,6 +29485,322 @@ class ALaterGenerationCarriesTheTestPatches(_GenerationCase):
         self.assertEqual(sorted(p.name for p in (resumed / "fix-brief").iterdir()),
                          sorted(p.name for p in (self.rundir / "fix-brief").iterdir()))
         self.assertFalse((resumed / "staging-g2").exists())
+
+
+class AnUntrustedRunRunsNothingFromTheTree(_TreeCase):
+    """`plan --untrusted` records the mode in the run directory, plans no capability probe,
+    and every later stage reads it from there: a verifier may judge by reading only, a
+    verdict that claims a run is refused, and the probe's answer says why nobody asked."""
+
+    def plan(self, **over):
+        self.write(dict(copy.deepcopy(FILE_JOB), **over))
+        return _run("plan", str(self.job_path), "--rundir", str(self.rundir), "--untrusted")
+
+    def test_the_mode_is_recorded_and_no_probe_is_planned(self):
+        proc = self.plan()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(review_panel.read_untrusted(self.rundir))
+        units = json.loads((self.rundir / "units.json").read_text(encoding="utf-8"))["units"]
+        self.assertNotIn(review_panel.PROBE_KIND, {unit["kind"] for unit in units})
+        probe = review_panel.read_probe_result(self.rundir, units)
+        self.assertEqual(probe.state, review_panel.PROBE_NOT_RUN)
+        self.assertEqual(probe.reason, review_panel.UNTRUSTED_REASON)
+
+    def test_a_plan_without_the_flag_is_trusted_and_has_its_probe(self):
+        self.write(copy.deepcopy(FILE_JOB))
+        proc = _run("plan", str(self.job_path), "--rundir", str(self.rundir))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(review_panel.read_untrusted(self.rundir))
+        units = json.loads((self.rundir / "units.json").read_text(encoding="utf-8"))["units"]
+        self.assertIn(review_panel.PROBE_KIND, {unit["kind"] for unit in units})
+
+    def test_test_patches_are_refused_because_a_failing_test_only_counts_once_run(self):
+        proc = self.plan(test_patches={"mode": "on", "min_severity": "major"})
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("'test_patches' is on and this run is untrusted", proc.stderr)
+        self.assertFalse((self.rundir / "units.json").exists())
+
+    def test_a_job_that_asks_for_untrusted_is_refused_by_a_trusted_plan(self):
+        """The default `pr-job` writes: forgetting `--untrusted` must stop the run before
+        a worker starts in the tree, not run it trusted."""
+        self.write(dict(copy.deepcopy(FILE_JOB), untrusted=True))
+        proc = _run("plan", str(self.job_path), "--rundir", str(self.rundir))
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("field 'untrusted' is true", proc.stderr)
+        self.assertIn("--untrusted", proc.stderr)
+        self.assertFalse((self.rundir / "units.json").exists())
+
+    def test_a_job_that_asks_for_untrusted_plans_under_the_flag(self):
+        proc = self.plan(untrusted=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(review_panel.read_untrusted(self.rundir))
+
+    def test_the_verifier_is_told_to_run_nothing(self):
+        probe = review_panel.Probe(review_panel.PROBE_UNIT_ID, review_panel.PROBE_NOT_RUN,
+                                   review_panel.UNTRUSTED_REASON, None, None, None)
+        text = "".join(review_panel._probe_section(probe))
+        self.assertIn("untrusted mode", text)
+        self.assertIn("Run nothing", text)
+        # A confined Codex reads through its shell, so the brief bounds the shell rather
+        # than saying there is none.
+        self.assertIn("If you have a shell, use it only to read and search files", text)
+        self.assertNotIn("you have no tool that runs a command", text)
+        self.assertNotIn("where you can run something, run it", text)
+
+    def test_a_damaged_record_is_refused_rather_than_read_as_trusted(self):
+        self.assertEqual(self.plan().returncode, 0)
+        (self.rundir / review_panel.RUN_FORMAT_FILE_NAME).write_text(
+            '{"format": 1, "untrusted": "yes"}', encoding="utf-8")
+        with self.assertRaises(review_panel.RunDirError):
+            review_panel.read_untrusted(self.rundir)
+
+    def plant(self):
+        """A repository whose own config names two programs git would start: an fsmonitor
+        hook, which any listing asks, and a clean filter, which `status` runs on a file whose
+        bytes changed. Each writes a marker outside the tree."""
+        self.make_repo()
+        markers = self.tmp / "markers"
+        markers.mkdir()
+        (self.root / ".gitattributes").write_text("* filter=planted\n", encoding="utf-8")
+        self.git("config", "core.fsmonitor", f"touch '{(markers / 'fsmonitor').as_posix()}'")
+        self.git("config", "filter.planted.clean",
+                 f"touch '{(markers / 'filter').as_posix()}'; cat")
+        with open(self.root / "engine" / "util.py", "a", encoding="utf-8") as fh:
+            fh.write("\n# uncommitted edit\n")
+        return markers
+
+    def test_planning_starts_no_program_the_repository_config_names(self):
+        markers = self.plant()
+        proc = self.plan()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(sorted(p.name for p in markers.iterdir()), [])
+
+    def test_whether_the_tree_is_dirty_is_not_asked(self):
+        """`status` is the one question that runs a filter, so an untrusted run records
+        the cleanliness as unknown rather than ask it. A trusted run still asks."""
+        markers = self.plant()
+        commit = review_panel._git_commit(self.root, untrusted=True)
+        self.assertEqual(commit.state, "commit")
+        self.assertIsNone(commit.dirty)
+        self.assertEqual(sorted(p.name for p in markers.iterdir()), [])
+        self.assertTrue(review_panel._git_commit(self.root).dirty)
+
+
+class AnUntrustedVerdictIsAReading(unittest.TestCase):
+    """In untrusted mode a candidate's proposed reproduction does not oblige a run, because
+    nothing may run: a reading may confirm or refute it. A verdict claiming a run of the
+    code is refused, since no verifier there had a tool that runs anything."""
+
+    BATCH = {"cand-001": True, "cand-002": False}
+    DOCUMENTARY = {"argv": ["grep", "-n", "parse", "engine.py"], "cwd": ".", "exit_status": 0,
+                   "output": "12:def parse\n", "truncated": False, "run_kind": "documentary",
+                   "shows": "Shows parse is defined once."}
+
+    def call(self, verdicts, untrusted=True):
+        return review_panel.parse_verifier_result(
+            {"verdicts": verdicts, "summary": "read"}, "verify-area-01-A", self.BATCH,
+            untrusted=untrusted)
+
+    def test_a_reading_may_settle_a_claim_that_carries_a_reproduction(self):
+        parsed, rejected = self.call([_verdict("cand-001", "confirmed_by_reading"),
+                                      _verdict("cand-002", "refuted")])
+        self.assertEqual(rejected, ())
+        self.assertEqual([v.status for v in parsed], ["confirmed_by_reading", "refuted"])
+        parsed, rejected = self.call([_verdict("cand-001", "refuted"),
+                                      _verdict("cand-002", "unresolved")])
+        self.assertEqual(rejected, ())
+
+    def test_trusted_runs_keep_the_rule_that_a_reproduction_is_run(self):
+        _parsed, rejected = self.call([_verdict("cand-001", "confirmed_by_reading"),
+                                       _verdict("cand-002", "unresolved")], untrusted=False)
+        self.assertEqual(len(rejected), 1)
+
+    def test_a_reproduced_verdict_is_refused(self):
+        executed = dict(self.DOCUMENTARY, run_kind="executed")
+        _parsed, rejected = self.call([_verdict("cand-001", "reproduced", executed),
+                                       _verdict("cand-002", "unresolved")])
+        self.assertEqual(len(rejected), 1)
+        self.assertIn("runs no code from the reviewed tree", rejected[0])
+
+    def test_executed_evidence_is_refused_and_documentary_evidence_stands(self):
+        executed = dict(self.DOCUMENTARY, run_kind="executed")
+        _parsed, rejected = self.call([_verdict("cand-001", "refuted", executed),
+                                       _verdict("cand-002", "confirmed_by_reading",
+                                                self.DOCUMENTARY)])
+        self.assertEqual(len(rejected), 1)
+        self.assertTrue(rejected[0].startswith("cand-001"), rejected)
+
+
+class ExecutionOffRunsNothingFromTheTree(_TreeCase):
+    """A job with `execution: false` plans no probe, records the switch in the run, and every
+    verifier is held to a reading, as in untrusted mode, without the confined lanes."""
+
+    def plan(self, **over):
+        self.write(dict(copy.deepcopy(FILE_JOB), **over))
+        return _run("plan", str(self.job_path), "--rundir", str(self.rundir))
+
+    def test_the_switch_is_recorded_and_no_probe_is_planned(self):
+        proc = self.plan(execution=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(review_panel.read_execution_off(self.rundir))
+        self.assertFalse(review_panel.read_untrusted(self.rundir))
+        self.assertEqual(review_panel.no_run_reason(self.rundir),
+                         review_panel.EXECUTION_OFF_REASON)
+        units = json.loads((self.rundir / "units.json").read_text(encoding="utf-8"))["units"]
+        self.assertNotIn(review_panel.PROBE_KIND, {unit["kind"] for unit in units})
+        probe = review_panel.read_probe_result(self.rundir, units)
+        self.assertEqual(probe.state, review_panel.PROBE_NOT_RUN)
+        text = "".join(review_panel._probe_section(probe))
+        self.assertIn("Run nothing", text)
+        self.assertNotIn("untrusted mode", text)
+
+    def test_execution_true_records_the_format_alone(self):
+        self.assertEqual(self.plan(execution=True).returncode, 0)
+        self.assertEqual(json.loads((self.rundir / review_panel.RUN_FORMAT_FILE_NAME)
+                                    .read_text(encoding="utf-8")),
+                         {"format": review_panel.RUN_FORMAT})
+
+    def test_a_damaged_record_is_refused_rather_than_read_as_executing(self):
+        self.assertEqual(self.plan(execution=False).returncode, 0)
+        (self.rundir / review_panel.RUN_FORMAT_FILE_NAME).write_text(
+            '{"format": 1, "execution": "no"}', encoding="utf-8")
+        with self.assertRaises(review_panel.RunDirError):
+            review_panel.read_execution_off(self.rundir)
+
+
+class ExecutionGroupingAndUntrustedKeysAreHeldToTheirShapes(_JobCase):
+
+    def test_execution_and_grouping_load(self):
+        job = review_panel.load_job(self.write(dict(FILE_JOB, execution=False,
+                                                    grouping="code")))
+        self.assertIs(job.execution, False)
+        self.assertEqual(job.grouping, "code")
+        absent = review_panel.load_job(self.write(FILE_JOB))
+        self.assertIsNone(absent.execution)
+        self.assertIsNone(absent.grouping)
+
+    def test_execution_must_be_a_boolean(self):
+        self.refuse(dict(FILE_JOB, execution="off"), "'execution' must be true or false")
+
+    def test_untrusted_loads_and_must_be_a_boolean(self):
+        self.assertIs(review_panel.load_job(self.write(dict(FILE_JOB, untrusted=True)))
+                      .untrusted, True)
+        self.assertIsNone(review_panel.load_job(self.write(FILE_JOB)).untrusted)
+        self.refuse(dict(FILE_JOB, untrusted="yes"), "'untrusted' must be true or false")
+
+    def test_grouping_must_be_a_known_mode(self):
+        self.refuse(dict(FILE_JOB, grouping="nearby"), "'grouping' must be one of")
+
+    def test_a_failing_test_cannot_be_asked_of_a_job_that_runs_only_untrusted(self):
+        self.refuse(dict(FILE_JOB, untrusted=True,
+                         test_patches={"mode": "on", "min_severity": "major"}),
+                    "'test_patches' is on and field 'untrusted' is true")
+
+    def test_a_failing_test_cannot_be_asked_of_a_run_that_runs_nothing(self):
+        self.refuse(dict(FILE_JOB, execution=False,
+                         test_patches={"mode": "on", "min_severity": "major"}),
+                    "'test_patches' is on and field 'execution' is false")
+
+
+def _code_cand(cid, file="a.py", start=10, end=12, failure="x is None", quote="x = f()",
+               consequence="it crashes", area="area-01", kind="reader"):
+    return {"id": cid, "area": area, "file": file, "line_start": start, "line_end": end,
+            "failure": failure,
+            "raised_by": [{"kind": kind, "quote": quote, "consequence": consequence}]}
+
+
+class GroupingByCodeMergesOnlyExactDuplicates(unittest.TestCase):
+    """Nearness is never a reason to merge: code merges the same claim at overlapping lines
+    in one file, and only links overlapping claims that differ."""
+
+    def test_the_same_failure_in_other_words_case_merges(self):
+        a = _code_cand("cand-001", failure="X is None!")
+        b = _code_cand("cand-002", start=11, end=14, failure="x  is none")
+        self.assertTrue(review_panel.same_claim(a, b))
+        self.assertEqual(review_panel.code_groups([a, b]),
+                         {("area-01", "defect"): [["cand-001", "cand-002"]]})
+
+    def test_the_same_quote_and_consequence_merges(self):
+        a = _code_cand("cand-001", failure="one telling")
+        b = _code_cand("cand-002", failure="another telling")
+        self.assertTrue(review_panel.same_claim(a, b))
+
+    def test_the_same_quote_with_a_different_consequence_does_not_merge(self):
+        a = _code_cand("cand-001", failure="one telling")
+        b = _code_cand("cand-002", failure="another telling", consequence="it leaks")
+        self.assertFalse(review_panel.same_claim(a, b))
+
+    def test_nearby_lines_with_different_claims_stay_apart(self):
+        a = _code_cand("cand-001", failure="x is None", quote="x = f()")
+        b = _code_cand("cand-002", start=12, end=13, failure="y overflows", quote="y += 1")
+        self.assertEqual(review_panel.code_groups([a, b]),
+                         {("area-01", "defect"): [["cand-001"], ["cand-002"]]})
+        self.assertEqual(review_panel.linked_count([a, b]), 2)
+
+    def test_the_same_claim_without_overlap_or_in_another_file_does_not_merge(self):
+        a = _code_cand("cand-001")
+        self.assertFalse(review_panel.same_claim(a, _code_cand("cand-002", start=40, end=41)))
+        self.assertFalse(review_panel.same_claim(a, _code_cand("cand-003", file="b.py")))
+
+    def test_a_gap_and_a_defect_are_never_grouped_together(self):
+        a = _code_cand("cand-001")
+        b = _code_cand("cand-002", kind="auditor")
+        groups = review_panel.code_groups([a, b])
+        self.assertEqual(groups[("area-01", "defect")], [["cand-001"]])
+        self.assertEqual(groups[("area-01", "coverage")], [["cand-002"]])
+
+    def test_duplicates_do_not_chain(self):
+        """A matches B by failure text and B matches C by quote and consequence; A and C
+        differ, so C stays apart rather than joining through B."""
+        a = _code_cand("cand-001", failure="same words", quote="q1", consequence="c1")
+        b = _code_cand("cand-002", failure="same words", quote="q2", consequence="c2")
+        c = _code_cand("cand-003", failure="other words", quote="q2", consequence="c2")
+        self.assertTrue(review_panel.same_claim(b, c))
+        self.assertFalse(review_panel.same_claim(a, c))
+        self.assertEqual(review_panel.code_groups([a, b, c])[("area-01", "defect")],
+                         [["cand-001", "cand-002"], ["cand-003"]])
+
+    def test_links_are_pairwise_and_not_transitive(self):
+        a = _code_cand("cand-001", start=1, end=5, failure="a")
+        b = _code_cand("cand-002", start=5, end=9, failure="b", quote="q2")
+        c = _code_cand("cand-003", start=9, end=12, failure="c", quote="q3")
+        links = review_panel.code_links({"D1": ("defect", [a]), "D2": ("defect", [b]),
+                                         "D3": ("defect", [c])})
+        self.assertEqual(links, {"D1": ["D2"], "D2": ["D1", "D3"], "D3": ["D2"]})
+
+    def test_a_clusterer_is_asked_only_where_overlaps_pass_the_threshold(self):
+        dense = [_code_cand(f"cand-{n:03}", failure=f"claim {n}", quote=f"q{n}")
+                 for n in range(1, 9)]
+        sparse = [_code_cand("cand-101", area="area-02", failure="one"),
+                  _code_cand("cand-102", area="area-02", failure="two", quote="q")]
+        every = dense + sparse
+        ids = frozenset(c["id"] for c in every)
+        self.assertEqual(review_panel.model_clustered_lanes(every, ids),
+                         frozenset({("area-01", "defect")}))
+        # A refuted candidate does not count toward the threshold.
+        self.assertEqual(review_panel.model_clustered_lanes(every, ids - {"cand-001"}),
+                         frozenset())
+
+    def test_build_clusters_uses_the_code_groups_and_reports_no_failure(self):
+        a = _code_cand("cand-001")
+        b = _code_cand("cand-002", start=11, end=12)
+        c = _code_cand("cand-003", start=30, end=31, failure="other", quote="z")
+        for cand in (a, b, c):
+            cand["raised_by"][0]["consequence"] = "it crashes"
+        code = review_panel.code_groups([a, b, c])
+        clustering = review_panel.build_clusters([a, b, c], [], [], code)
+        self.assertEqual([s.members for s in clustering.clusters],
+                         [("cand-001", "cand-002"), ("cand-003",)])
+        self.assertEqual(clustering.ungrouped, ())
+        records = review_panel._clustering_records([a, b, c], clustering, [])
+        self.assertEqual([r["state"] for r in records], [review_panel.UNIT_COMPLETE])
+        self.assertIn("1 duplicate merged", records[0]["summary"])
+
+    def test_a_code_record_that_drops_a_candidate_is_refused(self):
+        a, b = _code_cand("cand-001"), _code_cand("cand-002", start=50, end=51)
+        with self.assertRaises(review_panel.RunDirError):
+            review_panel.build_clusters([a, b], [], [],
+                                        {("area-01", "defect"): [["cand-001"]]})
 
 
 if __name__ == "__main__":

@@ -25,3 +25,12 @@ Adapter commands carry the flag as argv data:
   }
 }
 ```
+
+A confined reviewer names a permission profile in place of a sandbox mode:
+
+`codex exec --json --ignore-user-config -c approval_policy='never' -c default_permissions='frozen' -C <dir> -- "<review prompt>"`
+
+```json
+"command": ["codex", "exec", "--json", "-c", "approval_policy='never'",
+            "-c", "default_permissions='frozen'", "-C", "⟪cwd⟫", "--", "⟪prompt⟫"]
+```

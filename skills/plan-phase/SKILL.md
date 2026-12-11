@@ -18,7 +18,7 @@ Read a `Format: v2` plan document, propose an ordered **phase list** for approva
 produce v2 phase documents and an **`execution.md`** tracker. The original plan is
 never modified.
 
-Two things distinguish this from `/plan-phase-v1`:
+Two things distinguish this from the retired v1 suite:
 
 1. **The phase document is the durable state; the tracker is a derived index.** Every
    item of Work, every Test and every Gate box in a phase document is a checkbox ticked as
@@ -29,8 +29,8 @@ Two things distinguish this from `/plan-phase-v1`:
    advisory and is not parsed.
 2. **A distinct tracker filename — `execution.md`, never `phases.md`.** With `plan.md`'s
    `Format: v2` marker this is the entire v1↔v2 non-collision mechanism: v2 skills act
-   only on `Format: v2` plans and read/write `execution.md`; the v1 skills only ever
-   touch `phases.md`.
+   only on `Format: v2` plans and read/write `execution.md`; a v1 plan's tracker is
+   `phases.md`, which they never touch.
 
 Each phase is independently committable and sized for review cost. Every phase it emits carries a
 per-phase gate whose independent-review axis is a **different-model** `diff-review` when one is
@@ -53,9 +53,9 @@ choose the only `Format: v2` plan, or the most recently modified one, and note t
 assumption). Read the plan in full.
 
 **Confirm the `Format: v2` marker** — the `| Format | v2 |` row in the Status table.
-If it is absent, this is a v1 plan: do **not** proceed. Tell the user to run
-`/plan-phase-v1` instead (which writes `phases.md`). If operating autonomously, stop and
-report: "plan is not `Format: v2` — refusing to avoid a v1/v2 tracker collision."
+If it is absent, this is a v1 plan: do **not** proceed. Tell the user that the v1 skills
+have been removed, so the plan must be rewritten with `/plan-init` before it can be broken
+down. If operating autonomously, stop and report: "plan is not `Format: v2` — refusing to avoid a v1/v2 tracker collision."
 
 **Output directory:** phase documents and `execution.md` are always written into the
 **same directory as the plan file you just read** — every `plans/<slug>/` path below names

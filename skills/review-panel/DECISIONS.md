@@ -898,3 +898,78 @@ holds for any runtime. A runtime's own wording stays in the adapter, as
 **What would change it.** A failure the smoke test cannot reach because it is specific to one
 runtime and invisible in a small task. Even then, the fix is a better generic check, not a
 named one.
+
+## Untrusted mode runs nothing, not even in a container
+
+**Proposed.** Keep the reproductions in an untrusted run and put them in a container, or
+behind a flag that lets the operator run them anyway. A reading that a run could have
+settled is a weaker verdict, and the run is what this skill's fourth rule is for.
+
+**Declined.** The tree is untrusted because its code may be hostile, and a container is a
+boundary somebody has to configure correctly on every host the pack ships to, which nothing
+inside a run can confirm. A flag that runs it anyway is the same
+decision made at the worst moment, by whoever is in a hurry. So nothing runs: no probe, no
+reproduction, no failing test, and `test_patches` on is refused rather than quietly
+dropped, because a failing test counts only once it has run. Verifiers judge by reading,
+the engine refuses a verdict that claims a run, and the report and the fix brief say what
+was not run, so a reading is never presented as a pass.
+
+**Claude, or a confined Codex, and the supervisor checks it.** Codex with its shell
+disabled cannot read files, and with its read-only sandbox it can still run the tree's code
+and read the home directory. Claude's tool list can hold reading and searching alone; a
+Codex permission profile can hold the shell to reading one directory. The flags that make
+either so are easy to get wrong
+in a config, and some are not obvious: `--tools` alone keeps the user's MCP
+connectors; a settings file, the tree's or the user's, can run a hook or a key helper or
+grant reads outside the tree, so `--setting-sources=` loads none; and
+`--settings '{"disableAllHooks":true}'` stops plugins' hooks. So the supervisor judges every
+argv it launches, after its markers are filled, against an allow-list of flags, and the
+driver asks it the same question before planning.
+
+**Each Claude unit starts outside the snapshot.** The organization's managed hooks and
+helpers run whatever the command line says, and one that names a script by a relative path
+would find the snapshot's copy. So the driver gives an untrusted Claude no `--cwd`: the
+supervisor starts it in an empty directory, the driver names the unit's working directory
+and its input with `--untrusted-read`, the lane's command grants both with `--add-dir`, and
+the prompt says where the working directory is, since the payload's paths are relative to
+it. The supervisor refuses any other grant. diff-review's DECISIONS gives the reason for
+each of these settings.
+
+**What would change it.** A sandbox the pack can verify from inside the run, on every
+platform it ships to, that holds a process to reading one directory. Then a reproduction
+could run in it and the fourth rule would return.
+
+## Untrusted mode admits a confined Codex, and falls back to Claude
+
+**Proposed.** Keep untrusted mode on Claude alone: one product's tool list is the whole
+guarantee, and a second product doubles what has to be right.
+
+**Declined.** Two Claude lanes are one model, so every finding is checked by
+the model that raised it, and rule 3 is kept in form only. Codex's permission profile holds
+its shell to reading the minimal system paths and one directory, with no write and no
+network, and the operating system enforces it: bubblewrap on Linux, Seatbelt on macOS.
+So Codex can read the tree, and any command it runs can read nothing else, write nothing
+and reach no network. It is still told to run nothing. Four choices follow:
+
+- The supervisor admits one spelling: `codex exec` with the user's config and rules
+  ignored, approvals never, a profile granting `:minimal` and the launch directory read,
+  network off, web search off, and each feature that reaches past the sandbox switched off
+  by name. `--sandbox` and `sandbox_mode` are refused in every spelling, since each replaces
+  the profile with the older sandbox, which reads the home directory. So are `--trust`,
+  `-o`, whose file Codex writes outside the sandbox, and every flag or setting it does
+  not know, as for Claude.
+- The readable directory is the unit's own: the snapshot for a reader, the copy for a
+  verifier. The supervisor checks it against `--cwd`, so a profile for any other directory
+  never starts. The payload sits outside, so it goes on stdin.
+- Before planning, the driver asks Codex's own sandbox, with the lane's profile, to read a
+  file it is granted and to fail to read the file beside it, write, or connect. Where it
+  cannot, the lane runs the Claude lane's command: a run with one model is weaker, a run
+  with an unconfined Codex is not a review of untrusted code. The reason goes to stdout,
+  the progress log, `dispatch.json` and the report, and the rung derived from two Claude
+  lanes says one model.
+- A run that fell back is pinned as such, so a resume whose check now passes is refused
+  rather than mixing two models in one lane.
+
+**What would change it.** A Codex release that drops the profile, renames a feature the
+switches name (Codex refuses an unknown one, so the run falls back to Claude), or adds a
+way out the switches do not close. Each is a change to the supervisor's allow-list.

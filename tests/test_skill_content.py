@@ -78,10 +78,10 @@ import validate_cross_runtime as vcr  # noqa: E402
 # conversation, and whether that ask has to be explicit is a separate question about that
 # skill. The hazard these two carry is the one an unattended run walks into — a push nobody
 # was watching, to whatever branch happened to be checked out.
-PUSHING_EXECUTORS = ("plan-run", "plan-run-v1")
+PUSHING_EXECUTORS = ("plan-run",)
 
 # A guard that derives the default branch rather than assuming `main`, plus the literal
-# fallbacks for a repository the remote never answered for. All four push blocks ship the
+# fallbacks for a repository the remote never answered for. Both push blocks ship the
 # same shape; naming it here is what makes "port it" checkable.
 #
 # The derivation must ASK THE REMOTE. Reading `refs/remotes/origin/HEAD` instead has a
@@ -357,8 +357,8 @@ class PushGuards(unittest.TestCase):
         for skill, sites in found.items():
             self.assertTrue(sites, f"no `git push` block found in {skill} — discovery broke")
         self.assertGreaterEqual(
-            sum(len(s) for s in found.values()), 3,
-            f"expected at least three push paths across the executors, found {found}")
+            sum(len(s) for s in found.values()), 2,
+            f"expected at least two push paths across the executors, found {found}")
 
     def test_every_push_path_is_guarded_against_the_default_branch(self):
         offences = unguarded(guards_default_branch)
@@ -406,7 +406,7 @@ class PushGuards(unittest.TestCase):
         (_, denied, own), = enclosing_conditions(code)
         self.assertFalse(guards_default_branch(denied, own, code))
 
-    def test_the_guard_shape_plan_run_v1_already_ships_is_recognised(self):
+    def test_a_correct_branch_guard_is_recognised(self):
         """The predicates must accept a correct guard, or no fix could ever pass them."""
         code = shell_code(
             'branch="$(git rev-parse --abbrev-ref HEAD)"\n'
@@ -832,17 +832,16 @@ def _text(path: Path) -> str:
 class WriteLocationIsDerived(unittest.TestCase):
     """A breakdown skill must say where it writes before it starts writing.
 
-    Both `plan-phase` skills accept a plan anywhere — discovery takes a path argument — and
-    then spend the rest of the document saying `plans/<slug>/`. Read literally that sends a
-    plan found in `docs/` to a directory nothing will look in, so each has to state, once and
-    up front, that those paths name the plan's own directory.
+    `plan-phase` accepts a plan anywhere — discovery takes a path argument — and then spends
+    the rest of the document saying `plans/<slug>/`. Read literally that sends a plan found
+    in `docs/` to a directory nothing will look in, so it has to state, once and up front,
+    that those paths name the plan's own directory.
     """
 
-    CASES = (("plan-phase", "execution.md"), ("plan-phase-v1", "phases.md"))
+    CASES = (("plan-phase", "execution.md"),)
 
     # The directory has to be tied to the PLAN, not merely to "the same directory" as
-    # something. The two skills word it differently ("as the plan file you just read", "as
-    # the source plan file"), so the tie is what is matched, not either phrasing.
+    # something, so the tie is what is matched, not one phrasing.
     STATEMENT = re.compile(r"same directory as the (?:\w+ )*plan\b")
 
     def test_each_breakdown_skill_states_its_output_directory(self):
@@ -868,22 +867,13 @@ class WriteLocationIsDerived(unittest.TestCase):
 class OverwriteGuardsPrecedeTheirWrites(unittest.TestCase):
     """The guard has to run before the first write, not before the write it names.
 
-    `plan-phase-v1` writes the phase documents in Step 5 and `phases.md` in Step 6, so its
-    check for an existing `phases.md` has to open Step 5, not Step 6. Protecting the tracker
-    while overwriting the documents whose progress it points at is not protection, and the
-    half-executed plan is the common case.
+    The check for an existing tracker has to come before the first phase document is
+    written, not just before the tracker is. Protecting the tracker while overwriting the
+    documents whose progress it points at is not protection, and the half-executed plan is
+    the common case.
     """
 
-    def test_the_v1_tracker_guard_runs_before_any_phase_document_is_written(self):
-        body = _text(SKILLS / "plan-phase-v1" / "SKILL.md").lower()
-        guard = body.index("`phases.md` already exists")
-        first_write = body.index("create `plans/<slug>/phase-")
-        self.assertLess(
-            guard, first_write,
-            "the phases.md overwrite guard sits after the first phase-document write, so "
-            "it stops only once the damage is done")
-
-    def test_the_v2_tracker_guard_does_too(self):
+    def test_the_tracker_guard_runs_before_any_phase_document_is_written(self):
         body = _text(SKILLS / "plan-phase" / "SKILL.md").lower()
         guard = body.index("before writing anything into `plans/<slug>/`")
         first_write = body.index("create `plans/<slug>/phase-")
@@ -1455,9 +1445,9 @@ class RelativeMarkdownLinksResolve(unittest.TestCase):
 class ResumeReadsOnlyStateSomeStepWrites(unittest.TestCase):
     """A resume branch keyed on a box nobody ticks re-runs work that is already finished.
 
-    `plan-run-v1`'s 3a decides where an interrupted run re-enters by reading the phase
-    document's Task and Test boxes. If 3d ticks task boxes only, the middle branch (work
-    done, gate not yet run) is unreachable and a resumed run redoes the phase from the top.
+    `plan-run` decides where an interrupted run re-enters by reading the phase document's
+    Work and Tests boxes. If no step ticks one of them, the middle branch (work done, gate
+    not yet run) is unreachable and a resumed run redoes the phase from the top.
 
     This pins that case; it does not prove the general property, since a document could
     satisfy it by wording alone. The value is that deleting the instruction again fails.
@@ -1465,7 +1455,6 @@ class ResumeReadsOnlyStateSomeStepWrites(unittest.TestCase):
 
     # skill -> the box-bearing sections its resume branch keys on
     RESUME_SECTIONS = {
-        "plan-run-v1": ("Task", "Test"),
         "plan-run": ("Work", "Tests"),
     }
 
@@ -1623,8 +1612,13 @@ class EveryCodexExecReviewerIsPinnedReadOnly(unittest.TestCase):
         for i, line in enumerate(text.splitlines(), 1):
             if "codex exec" not in line:
                 continue
-            missing = [f for f in ('-s read-only', 'approval_policy="never"')
-                       if f not in line]
+            # The untrusted reviewer's read-only bound is a permission profile instead of
+            # `-s read-only`, which would replace that profile.
+            bound = ("-s read-only" in line
+                     or ("default_permissions=" in line and "network.enabled=false" in line))
+            missing = ([] if bound else ["-s read-only"]) + (
+                [] if re.search(r"""approval_policy=["']never["']""", line)
+                else ['approval_policy="never"'])
             if missing:
                 offenders.append(f"  :{i}: missing {missing}: {line.strip()[:90]}")
         self.assertEqual(
@@ -1922,7 +1916,8 @@ class TheContractAndTheCodeNameEachOther(unittest.TestCase):
         """An empty tuple is a statement; a missing key is an oversight. Keep them apart."""
         self.assertEqual(
             [s for s, c in vcr.PORTABILITY_SECTION_CHECKS.items() if c == ()],
-            ["Parallel", "Shell Assumptions", "Verifying a skill pack"],
+            ["Parallel", "Shell Assumptions", "v2 Planning-Workflow",
+             "Verifying a skill pack"],
             "the set of sections with no lexical rule changed — if that is deliberate, "
             "update this list in the same change so the next reader sees the two together")
 
@@ -2141,7 +2136,7 @@ class TheBoundedPollReportsWhatItActuallySaw(unittest.TestCase):
     claims any host.
     """
 
-    FILES = ("plan-run", "plan-run-v1")
+    FILES = ("plan-run",)
 
     def _detach_block(self, skill):
         doc = (SKILLS / skill / "SKILL.md").read_text(encoding="utf-8")
@@ -2249,11 +2244,11 @@ class ThePushAsksTheRemoteNotItsLocalCopy(unittest.TestCase):
 
     A branch deleted or rewound elsewhere leaves that ref still matching HEAD, so the guard
     decides the work is already published, skips the push, and the phase is ticked with
-    nothing on the remote. So every one of the four push sites asks the remote.
+    nothing on the remote. So both push sites ask the remote.
     """
 
     def _guards(self):
-        for skill in ("plan-run", "plan-run-v1"):
+        for skill in ("plan-run",):
             doc = (SKILLS / skill / "SKILL.md").read_text(encoding="utf-8")
             for line, body in fenced_blocks(doc):
                 if "git push origin HEAD" not in body:
@@ -2262,10 +2257,10 @@ class ThePushAsksTheRemoteNotItsLocalCopy(unittest.TestCase):
                 self.assertIsNotNone(start, f"{skill}:{line}: no branch lookup in the block")
                 yield skill, line, body[start.start():]
 
-    def test_the_four_push_sites_are_found(self):
+    def test_the_two_push_sites_are_found(self):
         """Anti-vacuity: the case below proves nothing if it iterates over nothing."""
         found = [(skill, line) for skill, line, _guard in self._guards()]
-        self.assertEqual(len(found), 4, f"expected four push sites, found {found}")
+        self.assertEqual(len(found), 2, f"expected two push sites, found {found}")
 
     @unittest.skipUnless(shutil.which("git") and BASH, "needs git and bash")
     def test_a_remote_branch_deleted_elsewhere_is_pushed_again(self):
@@ -2324,51 +2319,6 @@ class ThePushAsksTheRemoteNotItsLocalCopy(unittest.TestCase):
                     f"remote ref still matched HEAD, so the commit stayed unpublished while "
                     f"the phase ticks anyway. Block said: "
                     f"{(done.stdout + done.stderr).strip()[:160]!r}")
-
-
-class TheV1WindowsNoteAndResumeAreComplete(unittest.TestCase):
-    """Two places in the superseded suite where a partial statement changes what happens.
-
-    Its commit-and-push block carries four decisions. The adapter note for a native-Windows
-    shell — the one place a reader is told to reimplement the block — must name all four,
-    and the two easiest to leave out are the guards that stop every phase being pushed to
-    the default branch.
-
-    And its resume reads "Tasks and Tests ticked, Exit Criteria not" as ungated work. The
-    bookkeeping step ticks those criteria ONE AT A TIME, so a crash inside it leaves some
-    ticked: that reads as ungated, re-runs the gate, and lands the bookkeeping-only commit
-    the third branch exists to avoid.
-    """
-
-    def _doc(self):
-        return " ".join((SKILLS / "plan-run-v1" / "SKILL.md")
-                        .read_text(encoding="utf-8").split())
-
-    def _windows_note(self):
-        """Anchored on wording unique to the commit-and-push note. Two adapter notes in this
-        file now open with the same sentence, and the first one is the detached-work block's."""
-        doc = self._doc()
-        start = doc.index("carry out the same decisions with your shell's own syntax")
-        return doc[start:start + 600]
-
-    def test_the_windows_note_names_all_four_decisions(self):
-        note = self._windows_note()
-        for phrase, decision in (("staged", "committing only when something is staged"),
-                                 ("already published", "skipping an already-published tip"),
-                                 ("detached", "refusing to push a detached HEAD"),
-                                 ("default branch", "refusing to push the default branch")):
-            if phrase not in note:
-                self.fail(f"the note omits {decision}, so a reader reimplementing this "
-                          f"block on Windows drops that guard")
-
-    def test_the_resume_accounts_for_partly_ticked_exit_criteria(self):
-        doc = self._doc()
-        start = doc.index("Tasks and Tests ticked")
-        branch = doc[start:start + 900]
-        if "partly ticked" not in branch:
-            self.fail("the resume treats any unticked Exit Criterion as ungated work, so a "
-                      "crash part-way through ticking them re-runs a gate that passed and "
-                      "commits nothing but the ticks")
 
 
 class ShippedTextSaysWhatTheCodeDoes(unittest.TestCase):
@@ -3213,7 +3163,7 @@ class DiffReviewTakesASameCliBackend(unittest.TestCase):
         self.assertIn("six skills here could all be called", section)
         rest = raw[raw.index("### The rest of the pack"):raw.index("## Skill Inventory")]
         self.assertIn("`/handoff`", rest)
-        cycle = raw[raw.index("### The planning cycle"):raw.index("### Generations")]
+        cycle = raw[raw.index("### The planning cycle"):raw.index("### Plans from the earlier suite")]
         self.assertIn("`/xc`", cycle)
 
     def test_the_readme_no_longer_requires_both_clis(self):
@@ -3393,11 +3343,6 @@ class PlanSkillsOfferXc(unittest.TestCase):
     def test_the_next_step_line_survives(self):
         self.assertIn("run `/plan-phase <path>`", self._folded("plan-init"))
         self.assertIn("run `/plan-run <the plan file you read>`", self._folded("plan-phase"))
-
-    def test_the_v1_skills_do_not_offer_it(self):
-        for skill in ("plan-init-v1", "plan-phase-v1"):
-            with self.subTest(skill=skill):
-                self.assertNotIn("`xc`", self._folded(skill))
 
 
 if __name__ == "__main__":

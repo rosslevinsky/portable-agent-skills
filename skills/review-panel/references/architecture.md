@@ -13,9 +13,9 @@ Four pieces, each owning one thing.
 - **The driver, `review_panel_run.py`** — the loop and **every worker spawn**: bootstrap, the
   run lock, the attempt protocol, landing a reply, resume, providers, storage headroom, and
   the disposable working copies. It imports the engine and calls its stages **in-process**, so
-  no stage outlives the process that owns the run. Its command surface is five verbs — `run`,
-  `resynthesize`, `status`, `resolve-attempt`, `resolve-unit` — and `run` is filled in when the first
-  argument is none of them.
+  no stage outlives the process that owns the run. Its command surface is six verbs — `run`,
+  `resynthesize`, `status`, `resolve-attempt`, `resolve-unit`, `pr-job` — and `run` is filled in
+  when the first argument is none of them. `pr-job` writes a job and never touches a run.
 - **The engine, `review_panel.py`** — stage logic, and **it never spawns a worker**: `plan`,
   `route`, `cluster`, `merge`, `merge-check`, `synthesize`, `report`, plus `check` for parsing one reply. It does run
   `git`, which is not the same thing and is the distinction the placement rule below turns

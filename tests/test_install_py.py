@@ -1080,7 +1080,7 @@ class ANameThatCouldInjectAManifestEntryIsRefused(InstallBase):
                     "CON", "nul", "LPT1", "aux.md", "pipe|bar", "quote\"mark"):
             with self.subTest(name=bad):
                 self.assertFalse(install.is_safe_name(bad), f"{bad!r} must not reach a manifest")
-        for good in ("plan-run", "plan-run-v1", "web-verify", "tdd", "a"):
+        for good in ("plan-run", "plan-run-2", "web-verify", "tdd", "a"):
             with self.subTest(name=good):
                 self.assertTrue(install.is_safe_name(good), f"{good!r} is an ordinary skill name")
 

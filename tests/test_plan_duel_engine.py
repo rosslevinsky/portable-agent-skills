@@ -2806,8 +2806,8 @@ class AssembleSummaryTests(unittest.TestCase):
     def test_winner_line_routes_to_current_plan_phase_only(self):
         out = self._assemble()
         self.assertIn("feed it to `/plan-phase`", out)
-        # Never the superseded suite: a duel plan is stamped `Format: v2`, which
-        # `/plan-phase-v1` refuses outright, so routing there would dead-end.
+        # Never `/plan-phase-v1`: no skill of that name ships, so a pointer to it would
+        # leave the reader with no next step.
         self.assertNotIn("/plan-phase-v1", out)
 
 

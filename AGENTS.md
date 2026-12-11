@@ -28,10 +28,9 @@ the run fails without saying why.
 `skills/<name>/` alone, so a link to `PORTABILITY.md` or a path climbing out with `../` is
 dead on an installed machine. Do not add a helpful cross-reference to a root document.
 
-**The `-v1` skills duplicate their current counterparts on purpose.** Read the parity ledger
-in `CONTRIBUTING.md` before deduplicating anything. A fix to one side of a mirrored block
-lands in its mirror in the same change, and several differences between the two generations
-are deliberate rather than drift.
+**Some blocks are duplicated across skills on purpose.** Read the parity ledger in
+`CONTRIBUTING.md` before deduplicating anything. A fix to one side of a mirrored block lands
+in its mirror in the same change.
 
 **Do not write branded tool names into skill text.** No `Glob tool`, `Read tool`,
 `subagent_type`, `run_in_background`. Say what to do — "search for files matching `pattern`"

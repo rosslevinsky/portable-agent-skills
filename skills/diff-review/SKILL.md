@@ -217,6 +217,34 @@ different. A refused backend is a launch error: fall open and record why.
 > after the program: `codex exec --json -s read-only -c approval_policy="never" -m ⟪model⟫
 > ⟪backend_args⟫ …`, or `claude -p "<review prompt>" --model ⟪model⟫ ⟪backend_args⟫ …`.
 
+**`--untrusted`: code the user does not trust runs nowhere.** When the user passes it, or
+asks to review code they do not trust, the ladder above does not apply. Every reviewer
+is launched through the supervisor with `--untrusted`, which refuses before launch any argv
+but two shapes. The read-only Claude:
+`<python> <skill-dir>/review_runner.py --untrusted --idle 900 --deadline 1800 --untrusted-read <dir> --display <cap> --findings <f> --result-mode stream-transcript --verdict-json <v> -- claude -p --output-format stream-json --verbose --tools "Read,Grep,Glob" --strict-mcp-config --mcp-config <empty> --setting-sources= --settings <hooks-off> --add-dir <dir> -- "<review prompt>"`.
+`<empty>` and `<hooks-off>` are absolute paths of files outside the repository holding
+`{"mcpServers":{}}` and `{"disableAllHooks":true}`; files, because Windows PowerShell 5.1
+strips the quotes of inline JSON. No `--cwd`: the supervisor starts Claude in an empty
+directory, so the prompt names `<dir>` as the repository to read. And the confined Codex, which its sandbox lets read
+`<dir>` and nothing else, with no write and no network:
+`<python> <skill-dir>/review_runner.py --untrusted --idle 900 --deadline 1800 --cwd <dir> --stdin-file <diff> --display <cap> --findings <f> --result-mode stream-transcript --verdict-json <v> -- codex exec --json --ignore-user-config --ignore-rules -c approval_policy='never' -c default_permissions='frozen' -c "permissions.frozen.filesystem={':minimal'='read', '<dir>'='read'}" -c permissions.frozen.network.enabled=false -c web_search='disabled' <switches> --skip-git-repo-check -C <dir> -- "<review prompt>"`,
+where `<switches>` is `--disable <name>` for each of `apps`, `plugins`, `remote_plugin`,
+`browser_use`, `browser_use_external`, `in_app_browser`, `computer_use`,
+`image_generation`, `tool_suggest`, `skill_mcp_dependency_install`, `hooks` and
+`view_image`. `<dir>` is absolute, `<diff>` is the selected diff in a file outside it, and
+the prompt says the diff is the stdin block and to read and search only. Never `-s` or
+`sandbox_mode`, which replace the confinement. The reviewer is the other model: from
+Claude, the confined Codex; from Codex, the read-only Claude. If the confined Codex is
+refused, cannot launch, or exits with a sandbox error (on Linux, no bubblewrap or no user
+namespaces), use the read-only Claude and report it same-model, with the reason. No rung 2
+or 3, and never an unconfined Codex: if Python or both launches fail,
+stop and say the review did not run. Run no test, and none of Step 3's confirming runs:
+the reviewer judges by reading. Step 1 changes too: review only a committed range, and
+skip `git status` and any work-tree diff, which run the repository's clean filters; run
+every git with `GIT_ALLOW_PROTOCOL=none` in its environment, as
+`git -c core.fsmonitor=false`, and a diff with `--no-ext-diff --no-textconv`. The report says untrusted mode ran nothing from the tree,
+and names the rung as usual, so a Claude author reviewed by Claude is same-model.
+
 **Waiting for the supervisor to finish — never poll for its process.** The completion
 signal is the **one-line JSON status** the supervisor prints to stdout — that is the
 authoritative result. The display log's final `[review_runner] end status=… exit=…` line

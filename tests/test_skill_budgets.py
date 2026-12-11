@@ -23,9 +23,6 @@ Every skill-root `*.md` counts, not `SKILL.md` alone: plan-duel's `init.md`, `ro
 `summary.md` are prose the duel works from, and because they are counted, moving prose
 out of `SKILL.md` into `round.md` leaves the measured total unchanged instead of reading as a
 reduction.
-
-**The v1 suite is excluded** and holds no budget. It is the superseded suite, on bugfix-only
-support: a new check would put its files under a rule they were never written to.
 """
 import json
 import sys
@@ -37,7 +34,6 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 from validate_cross_runtime import (  # noqa: E402
-    V1_SUITE_SKILLS,
     check_skill_budgets,
     iter_skill_roots,
     measure_skill_words,
@@ -146,21 +142,11 @@ class ExemptionTests(unittest.TestCase):
             budgets.write_text(json.dumps({"demo": 3}), encoding="utf-8")
             self.assertEqual(check_skill_budgets(skills, budgets), [])
 
-    def test_a_v1_skill_is_not_checked_even_when_it_has_no_budget(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            skills = root / "skills"
-            _skill(skills, "plan-run-v1", " ".join(f"w{i}" for i in range(9000)))
-            _skill(skills, "demo", "a b c")
-            budgets = root / "budgets.json"
-            budgets.write_text(json.dumps({"demo": 3}), encoding="utf-8")
-            self.assertEqual(check_skill_budgets(skills, budgets), [])
-
 
 class CoverageTests(unittest.TestCase):
     """A budget file that silently omits a skill is a ratchet with a hole in it."""
 
-    def test_a_non_v1_skill_without_a_budget_is_an_error(self):
+    def test_a_skill_without_a_budget_is_an_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             skills = root / "skills"
@@ -182,18 +168,6 @@ class CoverageTests(unittest.TestCase):
             errors = check_skill_budgets(skills, budgets)
             self.assertEqual(len(errors), 1, errors)
             self.assertIn("deleted", errors[0])
-
-    def test_a_v1_skill_may_not_carry_a_budget(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            skills = root / "skills"
-            _skill(skills, "demo", "a b c")
-            _skill(skills, "plan-run-v1", "a b c")
-            budgets = root / "budgets.json"
-            budgets.write_text(json.dumps({"demo": 3, "plan-run-v1": 3}), encoding="utf-8")
-            errors = check_skill_budgets(skills, budgets)
-            self.assertEqual(len(errors), 1, errors)
-            self.assertIn("plan-run-v1", errors[0])
 
 
 class FailClosedTests(unittest.TestCase):
@@ -318,7 +292,7 @@ class ShippedBudgetsTests(unittest.TestCase):
 
         A budget naming a skill that is not on disk is not skipped, but this test is not what
         catches it: `measure_skill_words` returns 0 for a missing directory, so a recorded 0
-        passes here on 0 == 0. `test_every_non_v1_skill_has_a_budget_and_no_v1_skill_does`
+        passes here on 0 == 0. `test_every_skill_has_a_budget`
         closes that case by asserting the recorded names ARE the names on disk.
         """
         recorded = json.loads(BUDGETS.read_text(encoding="utf-8"))
@@ -333,14 +307,13 @@ class ShippedBudgetsTests(unittest.TestCase):
             "reviewed, a shortfall is prose that grew without one. Move the number in the "
             f"same change as the prose: {drift}")
 
-    def test_every_non_v1_skill_has_a_budget_and_no_v1_skill_does(self):
+    def test_every_skill_has_a_budget(self):
         recorded = set(json.loads(BUDGETS.read_text(encoding="utf-8")))
         # `iter_skill_roots`, not a second `*/SKILL.md` glob: "which skills exist" is the
         # question the budget file answers, and a budget recorded for a skill the validator
         # refuses to walk (a symlinked root) would be a budget over nothing.
         on_disk = {p.parent.name for p in iter_skill_roots(SKILLS)}
-        self.assertEqual(recorded, on_disk - V1_SUITE_SKILLS)
-        self.assertEqual(recorded & V1_SUITE_SKILLS, set())
+        self.assertEqual(recorded, on_disk)
         self.assertGreater(len(recorded), 0, "no budgets recorded — discovery is broken")
 
 

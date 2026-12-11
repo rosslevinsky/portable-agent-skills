@@ -156,7 +156,8 @@ is unchanged; the only thing given up is model-independence, and Gate records th
 Gate asks for, so it is made here and nothing is passed through.
 
 **Confirm the `Format: v2` marker** (the `| Format | v2 |` row). If it is absent, this
-is a v1 plan: do **not** run it. Tell the user to use `/plan-run-v1` instead. If operating
+is a v1 plan: do **not** run it. Tell the user that the v1 skills have been removed, so the
+plan must be rewritten with `/plan-init` before it can run. If operating
 autonomously, stop and report: "plan is not `Format: v2` — refusing to avoid a v1/v2
 collision."
 

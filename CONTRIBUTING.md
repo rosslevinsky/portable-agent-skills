@@ -105,31 +105,26 @@ it which, or diff both. Then bring the change back on purpose, one step at a tim
 This is manual on purpose. An edit an agent made to its own instructions is worth reading
 before it becomes the instructions.
 
-## The two planning generations
+## The planning suite
 
-`plan-init` / `plan-phase` / `plan-run` are the current suite. The superseded generation
-ships alongside as `plan-init-v1` / `plan-phase-v1` / `plan-run-v1`.
+`plan-init` / `plan-phase` / `plan-run` are the planning suite. The generation before it,
+the `-v1` skills, has been removed.
 
 `plan-and-do` runs the current suite in order, with `xc` between the steps. It holds only
 the order, the stops and its `--go` argument, and loads each skill when that step starts, so
 a change inside a planning skill needs no matching change there. Rename, remove or reorder a
 planning skill's stops, or its `xc` offers, and `plan-and-do` must change with it.
 
-They **coexist without collision**. The current skills act only on a `plan.md` stamped
-`| Format | v2 |` and use an `execution.md` tracker, never `phases.md`. The `-v1` skills
-track state in `phases.md` and never touch `execution.md`. There is no migration path. The
-marker and the different tracker filename are all that keep the two apart.
+The skills act only on a `plan.md` stamped `| Format | v2 |` and use an `execution.md`
+tracker, never `phases.md`. A plan without the marker is an old one tracked in `phases.md`:
+`plan-phase` and `plan-run` refuse it rather than guess at its tracker. There is no
+migration path; such a plan is rewritten with `plan-init`.
 
 `execution.md` is a **checkbox list**: one box per phase, each linking that phase's document. No
 status values, no scheduling keys, no marker of its own. The **phase document is the durable
 state**, because its Work, Tests and Gate boxes are ticked as work proceeds. The tracker is only
 an index; the phase documents are the record it follows. That is what lets `plan-run` resume
 from the first unticked box and recover from a crash on its own.
-
-One rule about the two generations is about *skill text*, not a procedure, so it lives in
-the contract instead. Inside a `-v1` skill, references to siblings must be
-`-v1`-qualified while a forward redirect to the current suite must not be. See
-[PORTABILITY.md](PORTABILITY.md), "v2 Planning-Workflow Contract".
 
 `scripts/check_plan_tracker.py` checks the tracker. The schema of record is
 `skills/plan-phase/references/v2-templates.md`, which ships with the pack. **Change the
@@ -156,46 +151,8 @@ for some other benefit.**
 Some text is duplicated rather than shared, because a skill must stay self-contained once
 installed. **A fix to one side of a mirrored block is also made in its mirror, in the same change.**
 
-- **The v1/v2 skill pairs** — `plan-init-v1` ↔ `plan-init`, `plan-phase-v1` ↔ `plan-phase`,
-  `plan-run-v1` ↔ `plan-run`. A correctness fix that applies to both generations is
-  backported, adapted to the other side's vocabulary: v1 knows only `phases.md`, and no
-  v2-marker awareness may enter a v1 skill, **except** a read-only refuse-and-redirect
-  guard, where a v1 skill detects a `Format: v2` plan solely to stop and point at the v2
-  skill, never to act on it.
 - **The TDD red/green block** — duplicated by design across the plan-execution skills. Do
   not dedupe into a shared reference.
-- **Execution policy does not cross.** The v2 skills use a batched test cadence (filtered
-  tests while iterating; the phase's scoped tests once; the full suite only at a reconciling
-  or final phase), a **single-pass** embedded `cyw` at the gate, and **at most one commit per
-  phase**. A phase that stages nothing makes no commit. A CI fix may add one extra commit,
-  which is an exception to the count and never to the gate. Both review axes are skipped
-  together, and only when the phase has no reviewable diff. v1 keeps its original heavier
-  gate. Do not backport this to v1, and do not re-sync v2's gate to match v1's.
-- **v1 has no independent review axis, on purpose.** v2's gate runs `cyw` over the author's
-  own change *and* `diff-review` as a separate reviewer that never sees the author's
-  reasoning. v1's gate has only the first, so a v1 phase commits on the author reviewing
-  their own work. That asymmetry is **not** a defect: v1 is the superseded suite, and adding
-  a review axis to a deprecated path is feature work on the thing users are meant to leave.
-  v1's gate is heavier in *test cadence* and lighter in *independence*. Those are two
-  separate axes, and only the first is a policy divergence.
-- **Shape does not cross.** v2's `plan-run` runs a phase as four transitions (**Select,
-  Satisfy, Gate, Publish**) and v2's `plan-phase` emits a six-section phase document
-  (**Goal / Work / Tests / Verification / Gate / Evidence**). v1 keeps its lettered sub-steps
-  and its **Goal / Entry Criteria / Tasks / Tests / Verification / Exit Criteria / Commit**
-  document. These are the same lifecycle written differently, so porting one into the other
-  is a rewrite. A correctness fix *inside* one of those sections is still backported; check
-  first that it is a correctness fix and not a piece of the execution policy above.
-- **Plan document and index.** v2's `plan.md` carries only `Format` and `Suite` rows, because
-  nothing edits it after `plan-init` writes it; v1 keeps `Phase` / `State` / `Blocker` /
-  `Last updated`. v2's `plans/README.md` index has no `Status` column. Do not restore mutable
-  status fields to v2, and do not remove v1's.
-- **The `xc` offer is v2-only.** `plan-init` and `plan-phase` end by asking whether to run
-  the `xc` skill on what they wrote, and `plan-phase` also asks before it writes, about the
-  proposed phase list; `plan-init-v1` and `plan-phase-v1` do not. It is a capability, not a
-  fix, so it is not backported.
-- **Delegation is v2-only.** v2's `plan-run` tags each transition worker-safe or
-  orchestrator-only and ships `references/phase-worker-contract.md`. v1 has no worker concept.
-  Do not backport it; it is a capability, not a fix.
 - **The duel's condensed methodology** — `skills/plan-duel/init.md` mirrors `plan-init`'s
   content model (goal / success criteria / constraints / non-goals / affected areas). A
   content-model change to either is reflected in the other.

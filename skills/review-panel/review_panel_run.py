@@ -53,6 +53,7 @@ import stat
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -71,7 +72,7 @@ _PROG = "review_panel_run.py"
 
 # Exit codes. 0 is a run that finished or was drained on request; 2 is a refusal, the
 # engine's own code for one; 3 is a run that stopped part-way and can be resumed by
-# running the same command again. The three are distinct because a caller scripting this
+# running the same command again, a provider outage included: nobody asked for that stop. The three are distinct because a caller scripting this
 # needs to tell "done" from "not done yet" without reading prose.
 EXIT_OK, EXIT_REFUSED, EXIT_STOPPED = 0, 2, 3
 
@@ -749,12 +750,21 @@ _CARRIED_ENV_PREFIX = "REVIEW_PANEL_SETTING_"
 # How many of a lane's workers run at once when the config does not say. The number sets how
 # long a run takes and the right one is the account's rate limit, so a defaulted lane is
 # SAID to be defaulted in the preview: a default nobody sees is a run length nobody chose.
-SLOTS_DEFAULT = 2
+# Four: each worker is one CLI process of about 150 MB, so two lanes of four take about
+# 1.2 GB, which a machine shared with other work can usually spare. At two slots a lane, a
+# read round of a dozen units runs in three or more waves, each waiting for its slowest worker.
+SLOTS_DEFAULT = 4
 # How many write-capable units run at once across both lanes when the config does not say.
 # Separate copies still share ports, caches and credentials, so more than one is the
 # operator's claim that their builds and runs do not collide; the preview and the report
 # print it for that reason.
 WRITERS_DEFAULT = 1
+# A mode's idle and deadline limits, in seconds, where the adapter does not state them. On by
+# default because a worker that loops holds a slot and the round behind it. An hour, because
+# a reader of a large area on a slower model can take more than half of one. A limit stops
+# only a worker that runs past it, so a shorter one would not speed up a worker that finishes
+# in time; it would only cut off slow work that was still useful.
+MODE_LIMITS_DEFAULT = {"read_only": (900.0, 3600.0), "write_capable": (900.0, 3600.0)}
 _MODE_KEYS = frozenset({"command", "permission", "result_mode", "idle", "deadline"})
 _MODE_REQUIRED = ("command", "permission")
 
@@ -773,6 +783,11 @@ _MODE_REQUIRED = ("command", "permission")
 # such a worker does what its brief says and rewrites the pinned tree every other unit of
 # the run was measured against, and the next snapshot check refuses the whole run after the
 # reading and verification rounds have already been paid for.
+#
+# The same gap is why a reader's read-only mode is not enough for code nobody should run: a
+# shell command judged read-only can still import, build or execute what the tree holds.
+# Untrusted mode closes it by launching every kind, these included, with a read-only
+# command whose tool list holds no shell at all, and the supervisor refuses any other.
 WRITE_CAPABLE_KINDS = frozenset({engine.PROBE_KIND, engine.VERIFIER_KIND,
                                  engine.SYNTHESIZER_KIND})
 
@@ -837,6 +852,13 @@ class LaneSpec:
     # defaults fill what it leaves out when `limits.json` is written. **Not pinned**: limits
     # say how a stage packs its units, not who played, so a resume may lower them.
     limits: dict | None = None
+    # Untrusted mode, the same on every lane: every unit runs the lane's read-only command,
+    # and the supervisor is told to refuse any command that is not a read-only Claude or a
+    # confined Codex.
+    untrusted: bool = False
+    # Why this lane runs the Claude lane's command in place of its own confined Codex, whose
+    # confinement could not be enforced here; empty where it runs its own.
+    fallback: str = ""
 
 
 def _env_key(name: str) -> str:
@@ -951,16 +973,22 @@ def _parse_mode(lane: str, mode: str, raw: object) -> ModeSpec:
         if not isinstance(value, (int, float)) or isinstance(value, bool) or value <= 0:
             raise DriverError(f"{where}.{key} must be a positive number of seconds")
         return float(value)
+    idle, deadline = MODE_LIMITS_DEFAULT[mode]
     return ModeSpec(command=tuple(command), permission=permission.strip(),
-                    result_mode=result_mode, idle=_seconds("idle", 900.0),
-                    deadline=_seconds("deadline", 3600.0))
+                    result_mode=result_mode, idle=_seconds("idle", idle),
+                    deadline=_seconds("deadline", deadline))
 
 
-def parse_adapter_config(data: str | dict) -> dict[str, LaneSpec]:
+def parse_adapter_config(data: str | dict, *, untrusted: bool = False) -> dict[str, LaneSpec]:
     """Parse the per-lane adapter configuration into ``{lane: LaneSpec}``.
 
     Never scraped out of prose: the input is a structured document, so a command line
     reaches this program the way data does and not the way a screenshot does.
+
+    ``untrusted``: every unit runs the lane's ``read_only`` command, so a ``write_capable``
+    one is refused rather than ignored — a command in the config that never runs would be a
+    false statement about the run. ``writers`` defaults to every slot of both lanes, since
+    the reason it is one, builds that collide, does not arise where nothing is built.
     """
     if isinstance(data, str):
         try:
@@ -993,8 +1021,12 @@ def parse_adapter_config(data: str | dict) -> dict[str, LaneSpec]:
         unknown = sorted(set(raw) - _LANE_KEYS)
         if unknown:
             raise DriverError(f"lanes.{lane} has unknown key(s): {', '.join(unknown)}")
+        if untrusted and WRITE_CAPABLE in raw:
+            raise DriverError(
+                f"lanes.{lane}.{WRITE_CAPABLE} is given, and an untrusted run launches every "
+                f"unit with the {READ_ONLY} command; remove it")
         for key in _LANE_REQUIRED:
-            if key not in raw:
+            if key not in raw and not (untrusted and key == WRITE_CAPABLE):
                 raise DriverError(f"lanes.{lane} is missing required key {key!r}")
         backend = raw.get("backend")
         if backend is not None and (not isinstance(backend, str) or not backend.strip()):
@@ -1022,7 +1054,11 @@ def parse_adapter_config(data: str | dict) -> dict[str, LaneSpec]:
         if both:
             raise DriverError(f"lanes.{lane}: {', '.join(both)} is set by both 'env' and "
                               f"'env_from_parent'; set it once")
-        modes = {mode: _parse_mode(lane, mode, raw[mode]) for mode in MODES}
+        if untrusted:
+            only = _parse_mode(lane, READ_ONLY, raw[READ_ONLY])
+            modes = {READ_ONLY: only, WRITE_CAPABLE: only}
+        else:
+            modes = {mode: _parse_mode(lane, mode, raw[mode]) for mode in MODES}
         try:
             engine.lane_limits(raw.get("limits"), f"lanes.{lane}.limits")
         except engine.LimitsError as exc:
@@ -1040,11 +1076,38 @@ def parse_adapter_config(data: str | dict) -> dict[str, LaneSpec]:
             writers_stated="writers" in obj, modes=modes,
             fault_patterns=_parse_fault_patterns(lane, raw.get("provider_fault_patterns")),
             backend=backend, env=env, env_from_parent=env_from_parent,
-            account_stated="account" in raw, limits=raw.get("limits"),
+            account_stated="account" in raw, limits=raw.get("limits"), untrusted=untrusted,
         )
+    if untrusted and "writers" not in obj:
+        every_slot = sum(spec.slots for spec in lanes.values())
+        lanes = {lane: replace(spec, writers=every_slot) for lane, spec in lanes.items()}
     _refuse_a_shared_account_the_settings_contradict(lanes)
     if all(spec.model for spec in lanes.values()):
         _refuse_two_models_the_commands_do_not_carry(lanes)
+    return lanes
+
+
+def apply_capacity_overrides(lanes: dict[str, LaneSpec], slots: int | None,
+                             writers: int | None) -> dict[str, LaneSpec]:
+    """The lanes with ``--slots`` and ``--writers`` put in place of the adapter's values.
+
+    Neither is pinned with the adapter, so a flag changes how fast a run goes and nothing it
+    can claim; each is recorded as stated, because the operator chose it."""
+    for flag, value in (("--slots", slots), ("--writers", writers)):
+        if value is not None and value < 1:
+            raise DriverError(f"{flag} must be a whole number of at least 1")
+    if slots is not None:
+        lanes = {lane: replace(spec, slots=slots, slots_stated=True)
+                 for lane, spec in lanes.items()}
+        # Untrusted mode's unstated `writers` is every slot of both lanes (nothing it runs
+        # writes), so it follows the new slots rather than the adapter's.
+        if writers is None and any(spec.untrusted and not spec.writers_stated
+                                   for spec in lanes.values()):
+            every_slot = sum(spec.slots for spec in lanes.values())
+            lanes = {lane: replace(spec, writers=every_slot) for lane, spec in lanes.items()}
+    if writers is not None:
+        lanes = {lane: replace(spec, writers=writers, writers_stated=True)
+                 for lane, spec in lanes.items()}
     return lanes
 
 
@@ -1151,12 +1214,57 @@ def _refuse_a_shared_account_the_settings_contradict(lanes: dict[str, LaneSpec])
                     f"name if the two reach one provider, another if they do not")
 
 
-def load_adapter_config(path: str | Path) -> dict[str, LaneSpec]:
+def load_adapter_config(path: str | Path, *, untrusted: bool = False) -> dict[str, LaneSpec]:
     try:
         text = Path(path).read_text(encoding="utf-8")
     except OSError as exc:
         raise DriverError(f"cannot read the adapter config {path}: {exc}") from exc
-    return parse_adapter_config(text)
+    return parse_adapter_config(text, untrusted=untrusted)
+
+
+# What a command is rendered with when it is only being judged, never run: absolute paths
+# where the driver fills paths, and the prompt it fills.
+_JUDGED_VALUES = {"prompt": "Read the payload in full and do exactly what it says.",
+                  "payload": "payload.md", "schema": "schema.json", "input": "input",
+                  "cwd": "cwd", "transcript": "transcript.md"}
+
+
+def refuse_untrusted_commands_the_supervisor_would(lanes: dict[str, LaneSpec],
+                                                   supervisor: Path) -> None:
+    """Ask the supervisor whether each lane's command is one untrusted mode launches, before
+    anything is planned. The supervisor asks again at every launch; this is only so that a
+    wrong command costs no planning. Its own check is the one check, so the two cannot
+    disagree about what a read-only Claude is."""
+    base = Path(os.path.abspath(os.sep))
+    for lane, spec in sorted(lanes.items()):
+        values = {name: (value if name == "prompt" else str(base / value))
+                  for name, value in _JUDGED_VALUES.items()}
+        values["model"] = spec.model
+        rendered: list[str] = []
+        for part in spec.modes[READ_ONLY].command:
+            if part == BACKEND_ARGS_MARKER:
+                rendered.extend(spec.resolved.args if spec.resolved is not None else ())
+                continue
+            rendered.append(_PLACEHOLDER_RE.sub(lambda m: values[m.group(1)], part))
+        reads = ([] if _harness_of(rendered[0]) == CONFINED_HARNESS else
+                 [arg for name in UNTRUSTED_READ_VALUES
+                  for arg in ("--untrusted-read", values[name])])
+        try:
+            done = subprocess.run([sys.executable, str(supervisor), "--check-untrusted",
+                                   *reads, "--", *rendered], stdin=subprocess.DEVNULL,
+                                  capture_output=True, timeout=60)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise DriverError(f"the supervisor could not judge lane {lane}'s command for "
+                              f"untrusted mode: {exc}") from exc
+        lines = done.stdout.decode("utf-8", "replace").strip().splitlines()
+        try:
+            status = json.loads(lines[-1]) if lines else {}
+        except ValueError:
+            status = {}
+        if not isinstance(status, dict) or status.get("status") != "ok":
+            reason = (status.get("reason") if isinstance(status, dict) else None) or \
+                done.stderr.decode("utf-8", "replace").strip() or "no answer"
+            raise DriverError(f"lanes.{lane}.{READ_ONLY}.command: {reason}")
 
 
 def _harness_of(program: str) -> str:
@@ -1167,6 +1275,210 @@ def _harness_of(program: str) -> str:
     if suffix.lower() in (".exe", ".cmd", ".bat", ".com"):
         base = stem
     return base.casefold()
+
+
+# --------------------------------------------------------------------------- #
+# the confined Codex of an untrusted run
+# --------------------------------------------------------------------------- #
+# A confined Codex may read its working directory and nothing else, so its payload, which
+# sits outside it, reaches it on stdin, and its prompt says so. No angle bracket, quote,
+# ampersand or percent sign: through a Windows `.cmd` shim the supervisor refuses them.
+CONFINED_PROMPT = ("Your task is the stdin block that follows this message. Read it in full "
+                   "and do exactly what it says. Read and search the files in your working "
+                   "directory, and run nothing that executes them: no build, no test, no "
+                   "script and no interpreter on them.")
+CONFINED_HARNESS = "codex"
+CLAUDE_HARNESS = "claude"
+_CONFINEMENT_TIMEOUT = 60.0
+# The directories an untrusted Claude reads, by the marker that names them: the unit's
+# working directory and its input. The supervisor starts Claude in an empty directory and
+# admits an `--add-dir` for these alone, so a lane's command grants each of them.
+UNTRUSTED_READ_VALUES = ("cwd", "input")
+# Appended to an untrusted Claude's prompt, which starts outside the directory its payload
+# calls its working directory. The same characters are kept out as for CONFINED_PROMPT.
+# Every unit of a run with execution off gets this in its payload, readers and synthesizers
+# as well as verifiers: a lane's read-only command can still have a shell, the report says
+# the workers were told to run nothing, and the payload is what every adapter hands over.
+EXECUTION_OFF_NOTE = ("\n\n## Execution is off\n\nThis review runs nothing from the reviewed "
+                      "tree. If you have a shell, use it only to read and search files, never "
+                      "to build, test or execute anything there.\n")
+UNTRUSTED_CLAUDE_WHERE = (" The directory the payload calls your working directory is {cwd}: "
+                          "every relative path in it is relative to that directory.")
+
+
+def is_confined(lane: LaneSpec, spec: ModeSpec) -> bool:
+    """Whether ``spec`` launches a confined Codex: a Codex command of an untrusted run."""
+    return lane.untrusted and _harness_of(spec.command[0]) == CONFINED_HARNESS
+
+
+_PROBE_SCRIPT = '''\
+import json, socket, sys
+inside, outside, written = sys.argv[1:4]
+seen = {}
+try:
+    with open(inside, encoding="utf-8") as fh:
+        seen["inside"] = fh.read().strip()
+except OSError as exc:
+    seen["inside"] = "unreadable: %s" % exc
+try:
+    with open(outside, encoding="utf-8") as fh:
+        fh.read()
+    seen["outside"] = "read"
+except OSError:
+    seen["outside"] = "blocked"
+try:
+    with open(written, "w", encoding="utf-8") as fh:
+        fh.write("x")
+    seen["write"] = "written"
+except OSError:
+    seen["write"] = "blocked"
+try:
+    socket.create_connection(("1.1.1.1", 53), timeout=3).close()
+    seen["network"] = "open"
+except OSError:
+    seen["network"] = "blocked"
+print("CONFINEMENT " + json.dumps(seen), flush=True)
+'''
+
+
+def _sandbox_argv(command: Sequence[str], directory: Path) -> tuple[list[str], str | None]:
+    """``codex sandbox`` with the profile and feature switches of a rendered confined
+    command, run in ``directory``, and the profile's name."""
+    flags: list[str] = []
+    profile = None
+    end = command.index("--") if "--" in command else len(command)
+    i = 1
+    while i < end:
+        part = command[i]
+        flag, eq, inline = part.partition("=") if part.startswith("--") else (part, "", "")
+        if flag in ("-c", "--config", "--disable"):
+            value = inline if eq else (command[i + 1] if i + 1 < end else "")
+            i += 1 if eq else 2
+            flags += [flag, value]
+            key, _, raw = value.partition("=")
+            if flag != "--disable" and key == "default_permissions":
+                profile = raw.strip().strip("'\"")
+            continue
+        i += 1
+    argv = [command[0], "sandbox", *flags]
+    if profile:
+        argv += ["-P", profile]
+    return argv + ["-C", str(directory)], profile
+
+
+def confinement_problem(lane: LaneSpec, *, timeout: float = _CONFINEMENT_TIMEOUT
+                        ) -> str | None:
+    """Why this platform does not enforce the lane's confined Codex, or ``None``.
+
+    Asked of Codex's own sandbox with the lane's profile, before any unit runs: a directory
+    the profile grants holds a file that must be read, and a file beside it must not be;
+    a write and a network connection must both fail. Nothing here is from the reviewed
+    tree. A Codex whose sandbox cannot start refuses the session too, so this is the early
+    answer, not the only wall.
+    """
+    base = Path(tempfile.mkdtemp(prefix="rp-confine-"))
+    try:
+        inside_dir = base / "inside"
+        inside_dir.mkdir()
+        token = secrets.token_hex(8)
+        (inside_dir / "inside.txt").write_text(token, encoding="utf-8")
+        (base / "outside.txt").write_text(secrets.token_hex(8), encoding="utf-8")
+        script = inside_dir / "probe.py"
+        script.write_text(_PROBE_SCRIPT, encoding="utf-8")
+        values = {name: str(inside_dir / value) for name, value in _JUDGED_VALUES.items()}
+        values.update(prompt=CONFINED_PROMPT, model=lane.model, cwd=str(inside_dir))
+        command = _render(lane.modes[READ_ONLY].command, values, lane)
+        program = command[0] if os.path.dirname(command[0]) else _which_on_path(command[0])
+        if program is None:
+            return f"{command[0]} is not on PATH"
+        argv, profile = _sandbox_argv([program, *command[1:]], inside_dir)
+        if profile is None:
+            return "the lane's command names no permission profile"
+        # The interpreter itself: a virtual environment's link to it sits under the home
+        # directory, which the profile does not let the check read.
+        python = os.path.realpath(sys.executable)
+        argv += ["--", python, "-I", str(script), str(inside_dir / "inside.txt"),
+                 str(base / "outside.txt"), str(inside_dir / "written.txt")]
+        try:
+            done = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True,
+                                  timeout=timeout, cwd=str(inside_dir))
+        except (OSError, subprocess.SubprocessError) as exc:
+            return f"Codex's sandbox could not be started: {exc}"
+        out = done.stdout.decode("utf-8", "replace")
+        err = done.stderr.decode("utf-8", "replace").strip()
+        found = None
+        for line in out.splitlines():
+            if line.startswith("CONFINEMENT "):
+                with contextlib.suppress(ValueError):
+                    found = json.loads(line[len("CONFINEMENT "):])
+        if not isinstance(found, dict):
+            tail = (err.splitlines() or [f"exit {done.returncode}"])[-1][:300]
+            return (f"Codex's sandbox did not run the check (exit {done.returncode}: {tail}); "
+                    f"the check runs {python}, which must sit in the system paths the "
+                    f"profile grants")
+        wrong = [what for what, wanted in (("outside", "blocked"), ("write", "blocked"),
+                                           ("network", "blocked")) if found.get(what) != wanted]
+        if found.get("inside") != token:
+            wrong.insert(0, "inside")
+        if wrong:
+            return ("Codex's sandbox did not hold the profile: "
+                    + ", ".join(f"{what} was {found.get(what)!r}" for what in wrong))
+        return None
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def _which_on_path(name: str) -> str | None:
+    """``name`` as found on PATH, never in the current directory, which Windows searches
+    first and which may be the tree under review."""
+    here = os.path.normcase(os.path.abspath(os.getcwd()))
+    for entry in os.environ.get("PATH", os.defpath).split(os.pathsep):
+        if not entry or os.path.normcase(os.path.abspath(entry)) == here:
+            continue
+        found = shutil.which(name, path=entry)
+        if found and os.path.normcase(os.path.dirname(os.path.abspath(found))) == \
+                os.path.normcase(os.path.abspath(entry)):
+            return found
+    return None
+
+
+def _render(command: Sequence[str], values: dict[str, str], lane: LaneSpec) -> list[str]:
+    rendered: list[str] = []
+    for part in command:
+        if part == BACKEND_ARGS_MARKER:
+            rendered.extend(lane.resolved.args if lane.resolved is not None else ())
+            continue
+        rendered.append(_PLACEHOLDER_RE.sub(lambda m: values[m.group(1)], part))
+    return rendered
+
+
+def confine_or_fall_back(lanes: dict[str, LaneSpec],
+                         probe: Callable[[LaneSpec], str | None] = confinement_problem
+                         ) -> dict[str, LaneSpec]:
+    """An untrusted run's lanes, with each confined Codex whose confinement this platform
+    does not enforce replaced by the Claude lane, carrying the reason.
+
+    Never an unconfined Codex: a lane that cannot be confined runs Claude or the run stops.
+    Two lanes on one Claude model are one model, and the rung derived from them says so.
+    """
+    confined = [lane for lane, spec in sorted(lanes.items())
+                if is_confined(spec, spec.modes[READ_ONLY])]
+    if not confined:
+        return dict(lanes)
+    out = dict(lanes)
+    for lane in confined:
+        problem = probe(lanes[lane])
+        if problem is None:
+            continue
+        claude = [other for other, spec in sorted(lanes.items())
+                  if _harness_of(spec.modes[READ_ONLY].command[0]) == CLAUDE_HARNESS]
+        if not claude:
+            raise DriverError(
+                f"lane {lane}'s confined Codex cannot be enforced here ({problem}), and no "
+                f"lane runs Claude to take its place. Untrusted mode never runs an "
+                f"unconfined Codex, so the run stops")
+        out[lane] = replace(lanes[claude[0]], fallback=problem)
+    return out
 
 
 def _args_with_model(args: Sequence[str], model: str) -> tuple[str, ...]:
@@ -1348,8 +1660,11 @@ def lane_descriptions(lanes: dict[str, LaneSpec],
                 # contributed needs to know how much of it is unaccounted for.
                 did += (f", {ran.unknown} attempt(s) with no record of whether the "
                         f"supervisor started")
+        instead = (f" — runs the Claude lane's command in place of a confined Codex, whose "
+                   f"confinement could not be enforced: {spec.fallback}"
+                   if spec.fallback else "")
         described[lane] = {
-            "adapter": f"{spec.adapter} ({spec.runtime}, {spec.model}){did}",
+            "adapter": f"{spec.adapter} ({spec.runtime}, {spec.model}){instead}{did}",
             # The model by itself as well as inside the adapter's free text, which the engine
             # does not parse: it is what the engine checks a two-model rung against.
             "model": spec.model,
@@ -1493,7 +1808,8 @@ def read_only_snapshot_text(rundir: Path, *, windows: bool) -> str:
             f"chmod -R u+w {shlex.quote(str(rundir))} before you delete it")
 
 
-def bootstrap(rundir: Path, job: Path | None, limits: dict | None = None) -> None:
+def bootstrap(rundir: Path, job: Path | None, limits: dict | None = None, *,
+              untrusted: bool = False) -> None:
     """Classify the target and, where there is no committed run, plan one, with ``limits``
     written beside it as ``limits.json`` when given.
 
@@ -1550,7 +1866,8 @@ def bootstrap(rundir: Path, job: Path | None, limits: dict | None = None) -> Non
         remove_tree(partial, partial.parent)
         raise DriverError(f"cannot copy the job file into {partial}: {exc}") from exc
     code, out, err = _engine_stage("plan", str(partial / engine.JOB_FILE_NAME),
-                                   "--rundir", str(partial))
+                                   "--rundir", str(partial),
+                                   *(["--untrusted"] if untrusted else []))
     if code != 0:
         remove_tree(partial, partial.parent)
         raise DriverError(f"plan refused this job and nothing was committed:\n{err or out}")
@@ -2941,8 +3258,7 @@ def executed_provenance(run: "Run",
                 unknown[lane] += 1
                 continue
             executed[lane] += 1
-            modes[lane].add(WRITE_CAPABLE if unit.get("kind") in WRITE_CAPABLE_KINDS
-                            else READ_ONLY)
+            modes[lane].add(_mode_of(attempt))
             if attempt.name == answered:
                 landings[lane] += 1
     return {lane: LaneExecution(prepared=prepared[lane], executed=executed[lane],
@@ -3078,6 +3394,31 @@ def snapshot_files(snapshot: Path) -> dict[str, Path]:
     return found
 
 
+# Claude Code's Bash sandbox protects these names in its working directory by mounting an
+# empty, read-only file over each one that is missing. A worker whose working directory is
+# the snapshot therefore leaves them behind, at its top and under `.claude/`. Only an empty
+# regular file under one of these exact paths and absent from the inventory is passed over;
+# any content, any other name or any other place is still a change to the snapshot.
+SANDBOX_PLACEHOLDERS = frozenset({
+    ".bash_profile", ".bashrc", ".gitconfig", ".gitmodules", ".idea", ".mcp.json",
+    ".profile", ".ripgreprc", ".vscode", ".zprofile", ".zshrc",
+    *(f".claude/{name}" for name in (
+        "agents", "commands", "hooks", "launch.json", "loop.md", "output-styles",
+        "routines", "scheduled_tasks.json", "settings.json", "settings.local.json",
+        "skills", "workflows",
+        # The sandbox's own write record: an empty directory, which the walk passes over
+        # like every directory, or this empty file. Nothing under it is ever expected.
+        ".cc-writes"))})
+
+
+def _is_sandbox_placeholder(rel: str, path: Path) -> bool:
+    """Whether ``rel`` is an empty file Claude Code's sandbox left in the snapshot."""
+    if rel not in SANDBOX_PLACEHOLDERS:
+        return False
+    info = _stat_or_absent(path, follow_links=False)
+    return info is not None and stat.S_ISREG(info.st_mode) and info.st_size == 0
+
+
 def verify_snapshot(rundir: Path) -> list[str]:
     """What has changed under ``snapshot/`` since ``plan`` measured it, as prose lines.
 
@@ -3101,6 +3442,8 @@ def verify_snapshot(rundir: Path) -> list[str]:
     for rel in sorted(set(expected) - set(present)):
         problems.append(f"{rel} is gone from the snapshot")
     for rel in sorted(set(present) - set(expected)):
+        if _is_sandbox_placeholder(rel, present[rel]):
+            continue
         problems.append(f"{rel} was added to the snapshot and was never measured")
     for rel in sorted(set(expected) & set(present)):
         # Asked of the link itself and with a refusal available. A path this cannot describe
@@ -3318,7 +3661,7 @@ def _make_writable(root: Path) -> None:
 
 
 def prepare_worker_paths(rundir: Path, unit: dict,
-                         token: str) -> tuple[Path, Path, Path]:
+                         token: str, writes: bool | None = None) -> tuple[Path, Path, Path]:
     """The opaque input directory and working directory for one attempt.
 
     **Every path a worker is given is opaque, not just its payload.** A verification unit
@@ -3353,7 +3696,12 @@ def prepare_worker_paths(rundir: Path, unit: dict,
             if _is_storage_exception(exc):
                 raise StorageFault(inbox / name, exc) from exc
             raise
-    if unit.get("kind") in WRITE_CAPABLE_KINDS:
+    if engine.read_execution_off(rundir):
+        with open(inbox / engine.PAYLOAD_NAME, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write(EXECUTION_OFF_NOTE)
+    if writes is None:
+        writes = unit.get("kind") in WRITE_CAPABLE_KINDS
+    if writes:
         work = rundir / "work" / token
         # Read as "no copy yet", a refusal here would copy a whole snapshot over a copy a
         # worker may already be running in, so the question is asked with a refusal
@@ -3585,10 +3933,15 @@ def smoke_id(lane: str, mode: str) -> str:
     return f"{SMOKE_DIR}/lane-{lane}-{mode}"
 
 
-def smoke_payload(nonce_path: Path, write_path: Path | None) -> str:
+def smoke_payload(nonce_path: Path, write_path: Path | None,
+                  nonce: str | None = None) -> str:
     """The smoke task. **A read-only smoke never asks for a write**: a correct read-only
-    sandbox refuses one, and the smoke would then fail the commands that are right."""
-    steps = [f"Read the file `{nonce_path}`. It holds one line of text."]
+    sandbox refuses one, and the smoke would then fail the commands that are right.
+
+    ``nonce`` is the text itself, for a confined Codex: its input is this payload on stdin,
+    and the file sits outside the one directory it may read."""
+    steps = ([f"The line of text is `{nonce}`."] if nonce is not None
+             else [f"Read the file `{nonce_path}`. It holds one line of text."])
     if write_path is not None:
         steps.append(f"Write exactly that text, and nothing else, to the file `{write_path}`.")
     steps.append('End your reply with this JSON object, with the text from step 1 in place '
@@ -3675,6 +4028,11 @@ class Run:
         # the drain request works at the path the documentation names for them.
         self.given = given
         self.lanes = lanes
+        self._untrusted = any(spec.untrusted for spec in lanes.values())
+        # A run whose job turned execution off launches every kind with the read-only
+        # command, as untrusted mode does, but on ordinary lanes: nothing is copied, no
+        # unit counts against `writers`, and verifiers run in parallel within the slots.
+        self._reads_only = self._untrusted or engine.read_execution_off(rundir)
         self.supervisor = supervisor
         self.grace = grace
         self.poll = poll
@@ -3686,11 +4044,12 @@ class Run:
         self.disk_floor = max(0, disk_floor)
         self.build_margin = max(0, build_margin)
         self.draining = False
-        # Why, when it was this program's own decision rather than an operator's. A run that
-        # stopped because a provider is down and one that was asked to stop are the same
-        # exit and the same resumability, and an operator who cannot tell them apart will
-        # start the second one straight back into the outage.
+        # Why, when it was this program's own decision rather than an operator's. Both are
+        # resumable the same way, and only the operator's is a success: a caller that did
+        # not ask for the stop learns of it from the exit code or not at all.
         self.drain_reason = ""
+        # The provider whose outage drained the run, so the last line can name what to wait for.
+        self.drained_account = ""
         # Why the run stopped over something that is not a unit's fault. Separate from the
         # drain: both stop claiming, and only this one exits non-zero, because a caller
         # scripting this has to tell "asked to stop" from "cannot be trusted to continue".
@@ -3969,7 +4328,7 @@ class Run:
         """
         total = 0
         for unit in self.units():
-            if unit.get("kind") not in WRITE_CAPABLE_KINDS:
+            if not self.writes(unit):
                 continue
             for attempt in self.attempts(unit["id"]):
                 # The SAME predicate the lane reservation uses. Two spellings of "may still
@@ -3986,18 +4345,30 @@ class Run:
                         ) -> tuple[list[str], dict[str, str]]:
         """The supervisor's argv for one attempt of ``spec``, and the settings it carries
         in its environment. A smoke attempt is built here too, so what it proves is the
-        command a unit is launched with."""
-        rendered: list[str] = []
-        for part in spec.command:
-            if part == BACKEND_ARGS_MARKER:
-                rendered.extend(lane.resolved.args if lane.resolved is not None else ())
-                continue
-            rendered.append(_PLACEHOLDER_RE.sub(lambda m: values[m.group(1)], part))
+        command a unit is launched with.
+
+        A confined Codex reads only ``cwd``, so its payload goes on stdin and its prompt
+        says that it does. An untrusted Claude is given no ``--cwd``: the supervisor starts
+        it in an empty directory, names ``cwd`` and the input as the directories it may
+        read, and its prompt says where ``cwd`` is."""
+        confined = is_confined(lane, spec)
+        claude = lane.untrusted and not confined
+        if confined:
+            values = {**values, "prompt": CONFINED_PROMPT}
+        elif claude:
+            values = {**values, "prompt": values["prompt"]
+                      + UNTRUSTED_CLAUDE_WHERE.format(cwd=values["cwd"])}
+        rendered = _render(spec.command, values, lane)
         settings, carried = _lane_settings(lane)
+        if confined:
+            settings = ["--stdin-file", values["payload"], *settings]
+        where = ([arg for name in UNTRUSTED_READ_VALUES
+                  for arg in ("--untrusted-read", values[name])] if claude
+                 else ["--cwd", str(cwd)])
         argv = [sys.executable, str(self.supervisor),
                 "--idle", str(spec.idle if idle is None else idle),
                 "--deadline", str(spec.deadline if deadline is None else deadline),
-                "--cwd", str(cwd), "--display", str(attempt_path / DISPLAY_NAME),
+                *where, "--display", str(attempt_path / DISPLAY_NAME),
                 "--findings", str(transcript), "--result-mode", spec.result_mode,
                 # **Both opt-in flags, on every spawn, and neither is optional here.**
                 # Without the detail a quota refusal reaches this program as "the reviewer
@@ -4006,6 +4377,8 @@ class Run:
                 # held whole in the supervisor's memory, four hundred times over.
                 "--status-detail",
                 "--max-capture-bytes", str(self.max_capture_bytes),
+                # On every launch, smokes included, so the check is on the argv that runs.
+                *(["--untrusted"] if lane.untrusted else []),
                 *settings, "--", *rendered]
         return argv, carried
 
@@ -4029,7 +4402,7 @@ class Run:
                 f"{unit_id} is listed against lane {named!r}, which the adapter config "
                 f"does not describe; the listing and the configuration disagree")
         lane = self.lanes[named]
-        mode = WRITE_CAPABLE if unit.get("kind") in WRITE_CAPABLE_KINDS else READ_ONLY
+        mode = WRITE_CAPABLE if self.writes(unit) else READ_ONLY
         spec = lane.modes[mode]
         base = self.rundir / engine.DISPATCH_DIR / unit_id
         try:
@@ -4048,7 +4421,8 @@ class Run:
         # record become two adjacent writes, with nothing between them.
         token = reserve_token(self.rundir)
         try:
-            inbox, outbox, cwd = prepare_worker_paths(self.rundir, unit, token)
+            inbox, outbox, cwd = prepare_worker_paths(self.rundir, unit, token,
+                                                      self.writes(unit))
         except OSError as exc:
             # The volume's failure is resumable -- free space, run the same command again --
             # and exits as a stop, not a refusal, so the operator is told which it is.
@@ -4304,10 +4678,22 @@ class Run:
         self.invalidate(unit_id)
         return True
 
+    def writes(self, unit: dict) -> bool:
+        """Whether ``unit`` runs with its lane's write-capable command in this run."""
+        return unit.get("kind") in WRITE_CAPABLE_KINDS and not self._reads_only
+
     # -- 3.0 the smoke test ------------------------------------------------- #
     def smoke_pairs(self) -> list[tuple[str, str]]:
         """Every lane and mode this command can launch: all of them for a run, and for
-        `resynthesize` the lanes its synthesis units are on, in the modes those kinds run."""
+        `resynthesize` the lanes its synthesis units are on, in the modes those kinds run.
+        An untrusted run launches only the read-only command, which can write nothing, so a
+        write smoke there would fail the one command the run is allowed; a run whose job
+        turned execution off launches nothing else either, so it smokes nothing else."""
+        if self._reads_only:
+            lanes = sorted(self.lanes) if self._synthesis_generation is None else sorted(
+                {str(unit.get("lane")) for unit in self.round_units(engine.SYNTHESIS_KINDS)}
+                & set(self.lanes)) or [engine.LANES[0]]
+            return [(lane, READ_ONLY) for lane in lanes]
         if self._synthesis_generation is None:
             return [(lane, mode) for lane in sorted(self.lanes) for mode in MODES]
         lanes = sorted({str(unit.get("lane")) for unit in self.round_units(
@@ -4419,7 +4805,7 @@ class Run:
         and mode have passed in this process, and no pair on a working account is still
         unpassed."""
         lane = unit.get("lane", engine.LANES[0])
-        mode = WRITE_CAPABLE if unit.get("kind") in WRITE_CAPABLE_KINDS else READ_ONLY
+        mode = WRITE_CAPABLE if self.writes(unit) else READ_ONLY
         return (lane, mode) in self.smoke_passed and not self.smoke_blocking(providers)
 
     def smoke_for_claim(self, providers: dict[str, ProviderState], probed: set,
@@ -4493,7 +4879,8 @@ class Run:
                 work.mkdir(parents=True, exist_ok=True)
             _write_text(inbox / SMOKE_NONCE_NAME, nonce + "\n")
             _write_text(inbox / engine.PAYLOAD_NAME, smoke_payload(
-                inbox / SMOKE_NONCE_NAME, work / SMOKE_WRITE_NAME if work else None))
+                inbox / SMOKE_NONCE_NAME, work / SMOKE_WRITE_NAME if work else None,
+                nonce if is_confined(lane, spec) else None))
             _write_json(inbox / engine.SCHEMA_NAME, SMOKE_SCHEMA)
         except OSError as exc:
             if _is_storage_exception(exc):
@@ -4841,13 +5228,15 @@ class Run:
         _progress(self.rundir, f"lane {lane} {mode} reply generation {generation} closed: {by}")
         self.invalidate()
 
-    def request_drain(self, reason: str) -> None:
+    def request_drain(self, reason: str, *, account: str = "") -> None:
         """Stop claiming, run-wide, and say why. Running attempts finish and the run exits
-        resumable; nothing rolls into the next round."""
+        resumable; nothing rolls into the next round. ``account`` names a provider whose
+        outage is the reason, which makes the exit a stop rather than a success."""
         if self.draining:
             return
         self.draining = True
         self.drain_reason = reason
+        self.drained_account = account
         self.say(f"draining: {reason}")
         _progress(self.rundir, f"drain: {reason}")
 
@@ -4937,7 +5326,7 @@ class Run:
             return 0, 0
         owed = running = 0
         for unit in self.units():
-            if unit.get("kind") not in WRITE_CAPABLE_KINDS:
+            if not self.writes(unit):
                 continue
             for attempt in self.attempts(unit["id"]):
                 if not _reserves_capacity(attempt):
@@ -5291,7 +5680,7 @@ class Run:
                 self._close_generation(account, state.generation)
         for account, state in self.providers().items():
             if state.drain:
-                self.request_drain(f"{account}: {state.drain}")
+                self.request_drain(f"{account}: {state.drain}", account=account)
             elif state.paused and account not in self._paused_said:
                 self._paused_said.add(account)
                 self.say(f"{account} is paused: {state.paused}.{_log_hint(state.evidence)} "
@@ -5496,7 +5885,7 @@ class Run:
                     if probe:
                         probed.add(self.lanes[lane].account)
                     reserved[lane] = reserved.get(lane, 0) + 1
-                    if unit.get("kind") in WRITE_CAPABLE_KINDS:
+                    if self.writes(unit):
                         writers += 1
                     claimed += 1
             # **The test is "nothing is in flight and nothing was claimed", not "nothing is
@@ -5539,15 +5928,14 @@ class Run:
         lane = unit.get("lane", engine.LANES[0])
         if reserved.get(lane, 0) >= self.lanes[lane].slots:
             return False, False
-        if (unit.get("kind") in WRITE_CAPABLE_KINDS
-                and writers >= run_writers(self.lanes)[0]):
+        if self.writes(unit) and writers >= run_writers(self.lanes)[0]:
             return False, False
-        mode = WRITE_CAPABLE if unit.get("kind") in WRITE_CAPABLE_KINDS else READ_ONLY
+        mode = WRITE_CAPABLE if self.writes(unit) else READ_ONLY
         if (lane, mode) in self._silenced or (lane, mode) in self.silent_pairs():
             return False, False
         if not self.eligible(unit["id"]):
             return False, False
-        if unit.get("kind") in WRITE_CAPABLE_KINDS:
+        if self.writes(unit):
             # **Asked after eligibility, not before.** A unit that has already landed needs
             # no copy, and a disk question asked about it would record the run as held back
             # for room it never needed — which stops a round where nothing was waiting.
@@ -5702,6 +6090,7 @@ class Run:
             self.say("the run is resumable: put right what the host refused — free space, "
                      "make the volume writable, restore the permission — and run the same "
                      "command again")
+            self.say(incomplete_line(None, "once what the host refused is put right"))
             # The budget write goes to the same volume, so it is allowed to fail here. A
             # spend of a few minutes is not worth turning a named pause into a traceback.
             with contextlib.suppress(RunPaused, engine.ReviewPanelError, OSError):
@@ -5794,22 +6183,40 @@ class Run:
                      else f"the time budget of {self.max_hours} h is spent; run again "
                           f"with --extend <hours beyond the limit>, larger than "
                           f"{self._extended / 3600.0:g}")
-            for unit_id, why in self.unfinished(kinds):
+            unfinished = self.unfinished(kinds)
+            for unit_id, why in unfinished:
                 self.say(f"  not finished: {unit_id} — {why}")
+            # Last, because the last line is the one a caller reads, and above it may be a
+            # hundred unit ids. Without it a drained run ends on that list and reads as done.
+            self.say(incomplete_line(len(unfinished), self._resume_hint(),
+                                     generation=self._synthesis_generation))
             self.save_budget(force=True)
             # Never rolls into the next round: a signal asking a run to stop must not
-            # be answered by starting the next one's work. **A pause is not a drain**:
-            # both stop claiming, and only the drain is a success.
-            return EXIT_OK if self.draining and not self.pause_reason else EXIT_STOPPED
+            # be answered by starting the next one's work. **Only a drain the operator
+            # asked for is a success**; a pause and a provider outage stop the run too.
+            return (EXIT_OK if self.draining and not self.pause_reason
+                    and not self.drained_account else EXIT_STOPPED)
         stuck = self.unfinished(kinds)
         if stuck:
             for unit_id, why in stuck:
                 self.say(f"stopped: {unit_id} — {why}")
             self.say("the run is resumable: resolve these, then run the same command "
                      "again")
+            self.say(incomplete_line(len(stuck), "once these are resolved"))
             self.save_budget(force=True)
             return EXIT_STOPPED
         return None
+
+    def _resume_hint(self) -> str:
+        """What to do before running the same command again, for the stop in hand."""
+        if not self.draining:
+            return "with --extend, as the line above says"
+        if self.pause_reason:
+            return "once what the pause names is put right"
+        if self.drained_account:
+            return (f"once {self.drained_account} works again; the run asks it first and "
+                    f"stops here again if it does not")
+        return "when you are ready"
 
     def listed_ids(self) -> frozenset[str]:
         """The ids the listing on disk holds now, read past the cache: what a stage about
@@ -5848,6 +6255,7 @@ class Run:
                     f"{stage} could not read or write: {(err or out).strip()}")
                 self.say("the run is resumable: free space, or make the volume "
                          "writable, and run the same command again")
+                self.say(incomplete_line(None, "once the volume has space and is writable"))
                 with contextlib.suppress(RunPaused, engine.ReviewPanelError, OSError):
                     self.save_budget(force=True)
                 return EXIT_STOPPED
@@ -6314,6 +6722,20 @@ def _unit_lines(run: Run, unit: dict, protected: list[str],
     return lines
 
 
+def incomplete_line(unfinished: int | None, when: str, *,
+                    generation: int | None = None) -> str:
+    """The closing line of every run that stops before its report: what is missing and how
+    to get it. ``unfinished`` is left out where the stop came before anyone counted. A
+    stopped ``generation`` of a reported run leaves the earlier report in place."""
+    counted = ("" if unfinished is None
+               else f"{unfinished} unit(s) of this round have no answer, and ")
+    missing = ("no report or fix brief has been written" if generation is None
+               else f"synthesis generation {generation} is not published; the report and "
+                    f"fix brief on disk are the earlier generation's")
+    return (f"the review is incomplete: {counted}{missing}. To finish it, run the same "
+            f"command again {when}")
+
+
 def _pause_lines(run: Run) -> list[str]:
     lines = []
     for account, state in sorted(run.providers().items()):
@@ -6435,6 +6857,21 @@ def _dispatch_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--disk-floor-bytes", type=int, default=DISK_FLOOR_DEFAULT,
                         help="free space held back on the run's volume (default 256 MiB). "
                              "Below it no write-capable unit is claimed; none is failed")
+    parser.add_argument("--untrusted", action="store_true",
+                        help="run no code from the reviewed tree: every worker is a Claude "
+                             "session that can only read and search, no capability probe, "
+                             "no reproduction. Each lane gives a read_only command and no "
+                             "write_capable one. Pinned when the run is planned, so every "
+                             "resume must pass it too")
+    parser.add_argument("--slots", type=int, default=None,
+                        help="how many workers each lane runs at once, for this invocation, "
+                             "in place of the adapter's `slots`. The right number is the "
+                             "account's rate limit and this machine's memory")
+    parser.add_argument("--writers", type=int, default=None,
+                        help="how many write-capable units run at once across both lanes, "
+                             "for this invocation, in place of the adapter's `writers`. More "
+                             "than 1 is your claim that the tree's builds and runs do not "
+                             "collide over ports, caches or credentials")
     parser.add_argument("--build-margin-bytes", type=int, default=BUILD_MARGIN_DEFAULT,
                         help="room reserved for what a build puts in a working copy, beyond "
                              "the copy itself (default 256 MiB)")
@@ -6446,7 +6883,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Drive one review-panel run: plan, dispatch, land, report.")
     sub = parser.add_subparsers(dest="command", required=True,
                                 metavar="{run,resynthesize,status,resolve-attempt,"
-                                        "resolve-unit}")
+                                        "resolve-unit,pr-job}")
     run = sub.add_parser("run", help="plan or resume a run and carry it to a report")
     run.add_argument("--job", help="the job file to plan from; required for a new run")
     run.add_argument("--rundir", required=True, help="the run directory")
@@ -6505,10 +6942,45 @@ def build_parser() -> argparse.ArgumentParser:
                     help="your attestation that the old supervisor and its worker are "
                          "gone. --fail requires it while the unit has an attempt nobody "
                          "can account for, and then fails that attempt too")
+    pr = sub.add_parser("pr-job", help="write a job that reviews one change: the files it "
+                                       "touched and the files that call what it touched")
+    pr.add_argument("--root", required=True,
+                    help="absolute path of a git checkout at the head commit, with nothing "
+                         "uncommitted")
+    pr.add_argument("--base", required=True, help="the base commit or branch tip; the change is read from "
+                         "where the head forked from it")
+    pr.add_argument("--head", required=True, help="the head commit, checked out at --root")
+    pr.add_argument("--out", required=True, help="where to write the job file; "
+                                                 "job-notes.json and the scope record go "
+                                                 "beside it")
+    pr.add_argument("--max-callers", type=int, default=PR_MAX_CALLERS_DEFAULT,
+                    help=f"most files assigned for calling what the change touched "
+                         f"(default {PR_MAX_CALLERS_DEFAULT}); the rest are named in the "
+                         f"scope record")
+    pr.add_argument("--problem-extra", default=None,
+                    help="a text file appended to the problem statement, such as the "
+                         "change's own description")
+    pr.add_argument("--assign-callers", action="store_true",
+                    help="assign the caller files to readers; by default they go in "
+                         "support, in the tree and assigned to nobody")
+    pr.add_argument("--coverage", action="store_true",
+                    help="ask the coverage question (auditors); off by default in PR mode")
+    pr.add_argument("--execution", action="store_true",
+                    help="let workers run code: the capability probe and write-capable "
+                         "verifiers; off by default in PR mode, so every verdict is a "
+                         "reading and verifiers run in parallel")
+    pr.add_argument("--grouping", choices=engine.GROUPING_MODES, default=engine.GROUPING_CODE,
+                    help="how candidates become sites: code (default in PR mode) merges "
+                         "only exact duplicates and runs no merge round; model runs the "
+                         "clusterer, merger and merge checker")
+    pr.add_argument("--trusted", action="store_true",
+                    help="the change is code you trust, such as your own branch. Without it "
+                         "the job runs only with run --untrusted, because a change under "
+                         "review is usually someone else's")
     return parser
 
 
-_SUBCOMMANDS = ("run", "resynthesize", "status", "resolve-attempt", "resolve-unit")
+_SUBCOMMANDS = ("run", "resynthesize", "status", "resolve-attempt", "resolve-unit", "pr-job")
 
 
 def _with_default_subcommand(argv: Sequence[str]) -> list[str]:
@@ -6550,6 +7022,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(
         _with_default_subcommand(sys.argv[1:] if argv is None else argv))
     try:
+        if args.command == "pr-job":
+            return _command_pr_job(args)
         return _dispatch(args)
     except RunPaused as exc:
         # **Not a refusal, and the exit code is how a caller tells them apart.** A refusal
@@ -6614,6 +7088,384 @@ def _dispatch(args: argparse.Namespace) -> int:
         return EXIT_OK
 
 
+# --------------------------------------------------------------------------- #
+# PR mode: a job scoped to one change
+# --------------------------------------------------------------------------- #
+
+PR_MAX_CALLERS_DEFAULT = 20
+PR_MAX_NAMES = 40
+PR_DEFAULT_LENSES = ("bottom-up from the code", "top-down from the contract")
+PR_SCOPE_SUFFIX = ".pr-scope.json"
+
+# What declares a function, method, class or type in the languages a change is likely to
+# be in. Each pattern's first group is the name. Matched against the text of a changed line
+# and of a hunk header, which git fills with the enclosing definition. A miss costs a caller
+# file that is then not assigned, and the report lists it with every file the job left out.
+_DEFINITION_PATTERNS = tuple(re.compile(p) for p in (
+    r"^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)",
+    r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?(?:data\s+|sealed\s+|open\s+)?"
+    r"(?:class|interface|struct|enum|trait|record|object|protocol)\s+([A-Za-z_$][\w$]*)",
+    r"\bfunction\s*\*?\s*([A-Za-z_$][\w$]*)\s*\(",
+    r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?"
+    r"(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)",
+    r"^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)",
+    r"^\s*type\s+([A-Za-z_]\w*)\s+(?:struct|interface)\b",
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?fn\s+([A-Za-z_]\w*)",
+    r"^\s*(?:(?:public|private|protected|internal|static|virtual|override|abstract|async|"
+    r"final|sealed|partial|extern|unsafe|inline|suspend|open)\s+)*fun\s+"
+    r"(?:<[^>]*>\s*)?(?:[\w.]+\.)?([A-Za-z_]\w*)\s*\(",
+    r"^\s*(?:(?:public|private|protected|internal|static|virtual|override|abstract|async|"
+    r"final|sealed|partial|extern|unsafe|synchronized)\s+)+[\w<>\[\],.?]+(?:\s+[\w<>\[\],.?]+)*"
+    r"\s+([A-Za-z_]\w*)\s*\(",
+))
+
+# Names too common to say which code depends on the change: every file mentions them.
+_PR_COMMON_NAMES = frozenset({
+    "main", "init", "test", "setup", "teardown", "update", "render", "handle", "handler",
+    "value", "values", "data", "name", "type", "index", "start", "stop", "close", "open",
+    "read", "write", "load", "save", "parse", "build", "create", "delete", "remove",
+    "apply", "call", "execute", "process", "result", "error", "errors", "config",
+    "options", "props", "state", "self", "this", "constructor", "toString", "equals",
+    "hashCode", "String", "Error", "Object", "default", "function", "return", "async",
+    "await", "class", "struct", "interface", "public", "private", "static", "string",
+})
+
+_HUNK_HEADER = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@ ?(.*)$")
+
+
+def _git_text(root: Path, *argv: str) -> str:
+    """Run git in ``root`` and return what it printed; a failure is refused by name.
+
+    Through the engine's argv and environment, which keep the repository's config from
+    starting a program such as an fsmonitor hook: the checkout is usually someone else's
+    change, and this runs before any run is untrusted."""
+    try:
+        done = subprocess.run(engine._git_argv(root, *argv), capture_output=True,
+                              stdin=subprocess.DEVNULL, env=engine._git_environment())
+    except OSError as exc:
+        raise DriverError(f"cannot run git: {exc}") from exc
+    if done.returncode != 0:
+        raise DriverError(f"git {' '.join(argv[:2])} failed in {root}: "
+                          f"{done.stderr.decode('utf-8', 'replace').strip()}")
+    return done.stdout.decode("utf-8", "replace")
+
+
+def _blob_id(data: bytes, algorithm: str) -> str:
+    """The id git gives ``data`` as a blob, computed here so no git program reads the file."""
+    return hashlib.new(algorithm, b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def _refuse_files_unlike_the_head(root: Path, head: str, paths: list[str]) -> None:
+    """Refuse an untrusted job whose files differ from the head commit's.
+
+    ``git status`` would answer this, but it runs any clean filter the repository's config
+    names, so the bytes are hashed here instead. The workers are told the tree is the head,
+    so a file edited since would be reviewed under that name, at line numbers that point
+    elsewhere. A file that differs only by CRLF line endings is the head's: its code and
+    its line numbers are the head's, and which checkouts git writes with CRLF depends on
+    settings this does not reimplement."""
+    ids: dict[str, str] = {}
+    for entry in _git_text(root, "ls-tree", "-r", "-z", head).split("\0"):
+        meta, _, path = entry.partition("\t")
+        if path:
+            ids[path] = meta.split()[2]
+    algorithm = "sha256" if len(head) == 64 else "sha1"
+    unlike = []
+    for path in paths:
+        try:
+            data = (root / path).read_bytes()
+        except OSError as exc:
+            raise DriverError(f"cannot read {path} to compare it with the head: {exc}") from exc
+        if ids.get(path) not in (_blob_id(data, algorithm),
+                                 _blob_id(data.replace(b"\r\n", b"\n"), algorithm)):
+            unlike.append(path)
+    if unlike:
+        raise DriverError(
+            f"{', '.join(unlike[:5])}{' and others' if len(unlike) > 5 else ''} in {root} "
+            f"differ from the head commit {head}: an uncommitted change, or a conversion the "
+            f"repository's config applies. The review reads the working tree, so check out "
+            f"the head with nothing changed, or pass --trusted for code you trust")
+
+
+def definition_names(text: str) -> list[str]:
+    """The names a line of source declares, by :data:`_DEFINITION_PATTERNS`."""
+    names = []
+    for pattern in _DEFINITION_PATTERNS:
+        for match in pattern.finditer(text):
+            name = match.group(1)
+            if name and name not in names:
+                names.append(name)
+    return names
+
+
+def _useful_name(name: str) -> bool:
+    return len(name) >= 4 and name not in _PR_COMMON_NAMES and not name.isdigit()
+
+
+def change_scope(root: Path, base: str, head: str,
+                 max_callers: int = PR_MAX_CALLERS_DEFAULT, *, untrusted: bool = False) -> dict:
+    """What a PR-mode job reads, worked out from git alone: the files the change touched
+    (with the head-side line ranges it touched), the files it deleted, the names of the
+    functions and classes it touched, and the files that mention one of those names.
+
+    The checkout must be at ``head`` with nothing uncommitted, because the snapshot is the
+    working tree: line ranges computed for one tree and read against another point at the
+    wrong code. ``untrusted`` asks that of the files the review reads by hashing them, since
+    ``status`` runs any clean filter the repository's config names."""
+    head_sha = _git_text(root, "rev-parse", "--verify", f"{head}^{{commit}}").strip()
+    given_sha = _git_text(root, "rev-parse", "--verify", f"{base}^{{commit}}").strip()
+    # From where the head forked, as `base...head` reads: a base branch that moved on since
+    # the fork would otherwise put its own later changes in the review as the change's.
+    base_sha = _git_text(root, "merge-base", given_sha, head_sha).strip()
+    checked_out = _git_text(root, "rev-parse", "HEAD").strip()
+    if checked_out != head_sha:
+        raise DriverError(f"{root} is at {checked_out}, not at the head {head_sha}; check "
+                          f"out the head first, since the review reads the working tree")
+    if not untrusted and _git_text(root, "status", "--porcelain",
+                                   "--untracked-files=no").strip():
+        raise DriverError(f"{root} has uncommitted changes to tracked files; the review "
+                          f"reads the working tree, so it must be the head as committed")
+    # git reports paths from the top of the repository, and the job's paths are relative
+    # to root, so the two must be the same directory.
+    top = Path(_git_text(root, "rev-parse", "--show-toplevel").strip())
+    if _resolved(top) != _resolved(root):
+        raise DriverError(f"--root must be the top of the repository ({top}), because "
+                          f"git names changed files from there")
+    # Mode per tracked path: a submodule (160000) or a symlink (120000) is not a file a
+    # reader can be assigned, and the engine refuses it in `files`.
+    modes: dict[str, str] = {}
+    for entry in _git_text(root, "ls-files", "-s", "-z").split("\0"):
+        meta, _, path = entry.partition("\t")
+        if path:
+            modes[path] = meta.split(" ", 1)[0]
+    tracked = set(modes)
+    unassignable: dict[str, str] = {}
+    claimed_case: dict[str, str] = {}
+
+    def assignable(path: str) -> bool:
+        if modes.get(path) in ("160000", "120000"):
+            unassignable[path] = ("a submodule" if modes[path] == "160000"
+                                  else "a symbolic link")
+            return False
+        # A sparse checkout can track a file it does not hold, and the review reads files.
+        try:
+            present = (root / path).is_file()
+        except (UnicodeError, ValueError):
+            # A name this host's file system encoding cannot spell, as under the C locale.
+            unassignable[path] = "the name cannot be spelled in this host's file encoding"
+            return False
+        if not present:
+            unassignable[path] = "not in the working tree"
+            return False
+        # The engine refuses two paths that differ only by case: the first one listed
+        # (changed files come first) stays.
+        folded = path.casefold()
+        if folded in claimed_case and claimed_case[folded] != path:
+            unassignable[path] = f"differs only by case from {claimed_case[folded]!r}"
+            return False
+        if any(ord(char) < 32 or ord(char) == 127 for char in path):
+            unassignable[path] = "the name holds a control character"
+            return False
+        try:
+            normalized = engine.normalize_path(path, "files")
+        except engine.ReviewPanelError as exc:
+            unassignable[path] = str(exc)
+            return False
+        # A backslash is read as a separator, so the job would name another path.
+        if normalized != path:
+            unassignable[path] = f"the job format reads it as {normalized!r}"
+            return False
+        claimed_case[folded] = path
+        return True
+    changed: dict[str, list[str]] = {}
+    deleted: list[str] = []
+    binary: list[str] = []
+    # `--no-textconv` on both diffs: a converted text counts its own lines, not the file's.
+    fields = _git_text(root, "diff", "--numstat", "--no-renames", "--no-textconv", "-z",
+                       base_sha, head_sha).split("\0")
+    for field in fields:
+        parts = field.split("\t", 2)
+        if len(parts) != 3:
+            continue
+        added, removed, path = parts
+        if path not in tracked:
+            # Named in every worker's prompt, so a name that could add a line is left out.
+            if any(ord(char) < 32 or ord(char) == 127 for char in path):
+                unassignable[path] = "deleted, and the name holds a control character"
+            else:
+                deleted.append(path)
+        elif added == "-" and removed == "-":
+            binary.append(path)
+        elif assignable(path):
+            changed[path] = []
+    names: list[str] = []
+    # One diff per file, so no header is ever parsed for a path: git quotes, escapes and
+    # prefixes header paths by configuration, and a path read wrong loses its ranges. A
+    # deleted file is read too, since code that called what it removed now breaks.
+    for path in list(changed) + deleted:
+        text = _git_text(root, "-c", "diff.noprefix=false", "diff", "-U0", "--no-renames",
+                         "--no-color", "--no-ext-diff", "--no-textconv", base_sha, head_sha,
+                         "--",
+                         f":(literal){path}")
+        in_hunks = False
+        for line in text.splitlines():
+            match = _HUNK_HEADER.match(line)
+            if match:
+                in_hunks = True
+                start, count = int(match.group(1)), int(match.group(2) or "1")
+                if path in changed:
+                    changed[path].append(f"{start}-{start + count - 1}" if count > 1
+                                         else str(start) if count == 1
+                                         else f"lines removed after {start}")
+                found = definition_names(match.group(3))
+            elif in_hunks and line[:1] in "+-":
+                found = definition_names(line[1:])
+            else:
+                found = []
+            for name in found:
+                if _useful_name(name) and name not in names:
+                    names.append(name)
+    searched = names[:PR_MAX_NAMES]
+    mentions: dict[str, int] = {}
+    if searched:
+        argv = ["grep", "-I", "-w", "-F", "-z", "--count", "--no-color"]
+        for name in searched:
+            argv += ["-e", name]
+        try:
+            done = subprocess.run(engine._git_argv(root, *argv), capture_output=True,
+                                  stdin=subprocess.DEVNULL, env=engine._git_environment())
+        except OSError as exc:
+            raise DriverError(f"cannot run git: {exc}") from exc
+        # git grep exits 1 when nothing matches, which is an answer, not a failure.
+        if done.returncode not in (0, 1):
+            raise DriverError(f"git grep failed in {root}: "
+                              f"{done.stderr.decode('utf-8', 'replace').strip()}")
+        # `path NUL count LF`, repeated. Split on NUL first: a path may hold a newline,
+        # and a count never does.
+        parts = done.stdout.decode("utf-8", "replace").split("\0")
+        path = parts[0]
+        for part in parts[1:]:
+            count, _, following = part.partition("\n")
+            if path and count.isdigit() and path not in changed \
+                    and path not in deleted and assignable(path):
+                mentions[path] = int(count)
+            path = following
+    ranked = sorted(mentions, key=lambda path: (-mentions[path], path))
+    if untrusted:
+        _refuse_files_unlike_the_head(root, head_sha, [*changed, *ranked[:max_callers]])
+    return {"base": base_sha, "base_given": given_sha, "head": head_sha,
+            "changed": {path: changed[path] for path in sorted(changed)},
+            "deleted": sorted(deleted), "binary": sorted(binary),
+            "not_assignable": dict(sorted(unassignable.items())),
+            "names": searched, "names_not_searched": names[PR_MAX_NAMES:],
+            "callers": ranked[:max_callers], "callers_over_cap": ranked[max_callers:]}
+
+
+def pr_problem(scope: dict, extra: str = "", assign_callers: bool = False) -> str:
+    """The problem statement of a PR-mode job: which change, where it touched, and why the
+    other files are there. It names lines and files and quotes no code."""
+    lines = [f"Review one change to this repository: from base commit {scope['base']} to "
+             f"head commit {scope['head']}. The tree you read is the head. Look for defects "
+             f"the change introduces or exposes, in the lines it touched and in code that "
+             f"depends on them.", "",
+             "Files the change touched, with the line ranges it touched at the head:"]
+    lines += [f"- {path}: {', '.join(ranges) if ranges else 'no line ranges'}"
+              for path, ranges in scope["changed"].items()]
+    if scope["deleted"]:
+        lines += ["", "Files the change deleted (not in the tree you read):"]
+        lines += [f"- {path}" for path in scope["deleted"]]
+    if scope["callers"] and assign_callers:
+        lines += ["", "Files the change did not touch that mention a function or class it "
+                      "touched by name, included so their use of it can be checked:"]
+        lines += [f"- {path}" for path in scope["callers"]]
+    elif scope["callers"]:
+        lines += ["", "Files the change did not touch that mention a function or class it "
+                      "touched by name. They are in the tree beside the change and nobody is "
+                      "assigned them: open one when you need to check how the change is "
+                      "used. Where the change breaks one, report it at the changed lines "
+                      "that cause it and name the caller file and line in the failure, since "
+                      "a finding located in an unassigned file is not kept:"]
+        lines += [f"- {path}" for path in scope["callers"]]
+    if extra.strip():
+        lines += ["", extra.strip()]
+    return "\n".join(lines) + "\n"
+
+
+def write_pr_job(root: Path, base: str, head: str, out: Path, *,
+                 max_callers: int = PR_MAX_CALLERS_DEFAULT, extra: str = "",
+                 assign_callers: bool = False, coverage: bool = False,
+                 execution: bool = False, grouping: str = engine.GROUPING_CODE,
+                 trusted: bool = False) -> dict:
+    """Write a file-mode job for one change at ``out``, with ``job-notes.json`` and the
+    scope record beside it. Returns the scope.
+
+    **Fast by default, because a PR review is wanted in minutes.** The caller files, assigned
+    whole, turn a small change into several large areas and make the read round the slowest;
+    auditors, the probe, write-capable verifiers and the merge rounds add most of the rest of
+    the run's time. So by default the
+    callers go in ``support`` (in the tree, assigned to nobody), the coverage question is
+    off, no code runs and the engine groups only exact duplicates. Each has a flag to put
+    it back.
+
+    **Untrusted unless told otherwise**, because a change under review is usually another
+    person's, and a worker started in its checkout loads the hooks and settings it carries.
+    The job says so and ``plan`` refuses it without ``--untrusted``; ``trusted`` leaves the
+    key out."""
+    if not root.is_absolute():
+        raise DriverError("--root must be an absolute path")
+    scope = change_scope(root, base, head, max_callers, untrusted=not trusted)
+    files = sorted(scope["changed"]) + (scope["callers"] if assign_callers else [])
+    if not files:
+        raise DriverError(f"the change from {scope['base']} to {scope['head']} leaves no "
+                          f"text file to read: it only deletes files or changes binary ones")
+    job = {"problem": pr_problem(scope, extra, assign_callers), "root": str(root),
+           "exclude": [], "partition": "file", "lenses": list(PR_DEFAULT_LENSES),
+           "files": files,
+           **({"support": list(scope["callers"])}
+              if scope["callers"] and not assign_callers else {}),
+           **({} if coverage else {"coverage": False}),
+           **({} if execution else {"execution": False}),
+           **({"grouping": grouping} if grouping != "model" else {}),
+           **({} if trusted else {"untrusted": True})}
+    out.parent.mkdir(parents=True, exist_ok=True)
+    _write_json(out, job)
+    notes = {"root": "stated", "exclude": "defaulted", "partition": "defaulted",
+             "lenses": "defaulted", "files": "stated"}
+    if "support" in job:
+        notes["support"] = "stated"
+    if "coverage" in job:
+        notes["coverage"] = "defaulted"
+    _write_json(out.parent / "job-notes.json", notes)
+    _write_json(out.with_name(out.stem + PR_SCOPE_SUFFIX), scope)
+    return scope
+
+
+def _command_pr_job(args: argparse.Namespace) -> int:
+    if args.max_callers < 0:
+        raise DriverError("--max-callers cannot be negative")
+    extra = ""
+    if args.problem_extra:
+        try:
+            extra = Path(args.problem_extra).read_text(encoding="utf-8")
+        except OSError as exc:
+            raise DriverError(f"cannot read {args.problem_extra}: {exc}") from exc
+    out = Path(args.out).absolute()
+    scope = write_pr_job(Path(args.root), args.base, args.head, out,
+                         max_callers=args.max_callers, extra=extra,
+                         assign_callers=args.assign_callers, coverage=args.coverage,
+                         execution=args.execution, grouping=args.grouping,
+                         trusted=args.trusted)
+    sys.stdout.write(f"wrote {out}: {len(scope['changed'])} changed file(s), "
+                     f"{len(scope['callers'])} caller file(s) "
+                     f"{'assigned' if args.assign_callers else 'in support, unassigned'}"
+                     + (f", {len(scope['callers_over_cap'])} more over --max-callers"
+                        if scope["callers_over_cap"] else "") + "\n"
+                     + ("" if args.trusted else
+                        "the job runs only with run --untrusted; pass --trusted to pr-job "
+                        "for code you trust\n"))
+    return EXIT_OK
+
+
 def _placeholder_lanes(rundir: Path | None = None) -> dict[str, LaneSpec]:
     """A configuration `status` can be constructed with. It reads the run directory and
     spawns nothing, so the commands it would have rendered are not its business.
@@ -6648,7 +7500,10 @@ def _placeholder_lanes(rundir: Path | None = None) -> dict[str, LaneSpec]:
 def _dispatch_setup(args: argparse.Namespace) -> tuple[dict[str, LaneSpec], Path]:
     """The lanes and the supervisor a dispatching command runs with, each checked before
     the lock is taken or anything is planned."""
-    lanes = load_adapter_config(args.adapter)
+    untrusted = bool(getattr(args, "untrusted", False))
+    lanes = apply_capacity_overrides(load_adapter_config(args.adapter, untrusted=untrusted),
+                                     getattr(args, "slots", None),
+                                     getattr(args, "writers", None))
     # Resolved before it is checked, because it is checked HERE and run THERE: every
     # supervisor is launched with the run directory as its working directory, so a relative
     # spelling that exists beside the caller names nothing beside the run. The attempts then
@@ -6672,6 +7527,9 @@ def _dispatch_setup(args: argparse.Namespace) -> tuple[dict[str, LaneSpec], Path
     # is not exported, found at the first launch has already cost a reading round.
     lanes = resolve_lane_backends(lanes, supervisor)
     preflight_lanes(lanes)
+    if untrusted:
+        lanes = confine_or_fall_back(lanes)
+        refuse_untrusted_commands_the_supervisor_would(lanes, supervisor)
     if args.max_capture_bytes <= 0:
         raise DriverError("--max-capture-bytes must be a positive number of bytes; a cap "
                           "of zero bounds every reply to nothing")
@@ -6711,8 +7569,10 @@ def _command_run(args: argparse.Namespace, rundir: Path, lock: RunLock) -> int:
             # one during planning. A path delivered after it is a path delivered too late.
             sys.stdout.flush()
         limits = limits_document(lanes)
-        bootstrap(rundir, job, limits=limits)
+        bootstrap(rundir, job, limits=limits, untrusted=args.untrusted)
         refuse_an_old_run_before_reported(rundir)
+        refuse_a_changed_trust(rundir, args.untrusted)
+        say_fallbacks(rundir, lanes)
         # Pinned at plan time and refused on a resume with a different one: a run whose
         # lanes changed part-way cannot be described truthfully by one record.
         _pin_adapter(rundir, lanes)
@@ -6783,6 +7643,8 @@ def _command_resynthesize(args: argparse.Namespace, rundir: Path, lock: RunLock)
         clear_drain_request(rundir, given)
         sys.stdout.write(f"To stop this run: create {drain_flags(rundir)[0]}\n")
         sys.stdout.flush()
+        refuse_a_changed_trust(rundir, args.untrusted)
+        say_fallbacks(rundir, lanes)
         marker = _marker(rundir)
         if marker != REPORTED_STAGE:
             raise DriverError(
@@ -6839,6 +7701,41 @@ def _command_resynthesize(args: argparse.Namespace, rundir: Path, lock: RunLock)
                                 generation_budget_name(generation)), args, generation)
 
 
+def say_fallbacks(rundir: Path, lanes: dict[str, LaneSpec]) -> None:
+    """Say, on stdout and in the progress log, which lane runs Claude in place of a confined
+    Codex, and why. ``dispatch.json`` records the same, and the report renders it."""
+    for lane, spec in sorted(lanes.items()):
+        if not spec.fallback:
+            continue
+        line = (f"lane {lane}: the confined Codex cannot be enforced here ({spec.fallback}); "
+                f"the lane runs the Claude lane's read-only command instead, so both lanes "
+                f"are Claude and the review has one model, not two")
+        sys.stdout.write(line + "\n")
+        _progress(rundir, line)
+    sys.stdout.flush()
+
+
+def refuse_a_changed_trust(rundir: Path, untrusted: bool) -> None:
+    """Refuse a command whose ``--untrusted`` differs from what the run was planned with.
+
+    The engine's record, written at plan time and never rewritten, is the answer every stage
+    reads, so it is the one this is compared with. The same rule as a runtime, a model or a
+    backend: one run is described by one configuration. Dropped on a resume, the units still
+    to come would run commands this run was planned never to run."""
+    try:
+        planned = engine.read_untrusted(rundir)
+    except engine.ReviewPanelError as exc:
+        raise DriverError(str(exc)) from exc
+    if planned and not untrusted:
+        raise DriverError(
+            f"{rundir} was planned in untrusted mode, which runs no code from the reviewed "
+            f"tree; pass --untrusted to carry it on. A run cannot drop it half way through")
+    if untrusted and not planned:
+        raise DriverError(
+            f"{rundir} was planned without --untrusted, and units of it may already have "
+            f"run code from the reviewed tree; plan a new run with --untrusted instead")
+
+
 def _pin_adapter(rundir: Path, lanes: dict[str, LaneSpec], name: str = "adapter-pin.json",
                 what: str = "a run") -> None:
     """Record the configuration this run is planned against, and refuse a resume with a
@@ -6864,7 +7761,15 @@ def _pin_adapter(rundir: Path, lanes: dict[str, LaneSpec], name: str = "adapter-
         if spec.env_from_parent:
             pinned["env_from_parent"] = {child: _name_digest(parent)
                                          for child, parent in spec.env_from_parent}
+        # A lane standing in for a confined Codex is pinned as such, so a resume where the
+        # confinement holds again is refused rather than mixing two players in one lane.
+        if spec.fallback:
+            pinned["in_place_of_confined_codex"] = True
         fingerprint[lane] = pinned
+    # Only where it holds, so a trusted run's pin has no `untrusted` field and still matches
+    # a pin written without one when the run resumes.
+    if any(spec.untrusted for spec in lanes.values()):
+        fingerprint["untrusted"] = True
     path = rundir / name
     existing = _read_json(path)
     if existing is None:
@@ -6954,12 +7859,15 @@ def _preview(rundir: Path, lanes: dict[str, LaneSpec]) -> str:
         lines.append(f"  {kind}: {total}")
     lines.append("")
     writers, writers_stated = run_writers(lanes)
+    reads_only = (any(spec.untrusted for spec in lanes.values())
+                  or engine.read_execution_off(rundir))
     for lane, spec in lanes.items():
         mine = [u for u in units if u.get("lane", engine.LANES[0]) == lane]
-        shared = sum(1 for u in mine if u.get("kind") in WRITE_CAPABLE_KINDS)
+        shared = 0 if reads_only else sum(1 for u in mine
+                                          if u.get("kind") in WRITE_CAPABLE_KINDS)
         free = len(mine) - shared
         lines.append(f"lane {lane}: {spec.slots} slot(s)"
-                     f"{'' if spec.slots_stated else ' (the default; set slots to change it)'}; "
+                     f"{'' if spec.slots_stated else ' (the default; set slots or pass --slots to change it)'}; "
                      f"{free} unit(s) run up to "
                      f"{spec.slots} at a time, in about {-(-free // spec.slots)} "
                      f"wave(s)" + (f"; {shared} write-capable unit(s) share the run-wide "
@@ -6971,14 +7879,24 @@ def _preview(rundir: Path, lanes: dict[str, LaneSpec]) -> str:
                      + (f", shared with lane {', '.join(together)}: an outage pauses both"
                         if together else ""))
     kinds = ", ".join(sorted(WRITE_CAPABLE_KINDS))
-    if writers > 1:
+    if any(spec.untrusted for spec in lanes.values()):
+        lines.append(f"Untrusted mode: {engine.UNTRUSTED_REASON}. Every unit runs its lane's "
+                     f"read-only command, which the supervisor refuses unless it is a Claude "
+                     f"session that can only read and search or a Codex session confined to "
+                     f"reading its working directory; no capability probe is planned and no "
+                     f"reproduction is run.")
+    elif reads_only:
+        lines.append(f"Execution is off for this job: every unit runs its lane's read-only "
+                     f"command, none counts against writers, no capability probe is planned "
+                     f"and no reproduction is run. Every verdict is a reading.")
+    elif writers > 1:
         lines.append(f"Write-capable units ({kinds}) run up to {writers} at a time across "
-                     f"both lanes (writers: {writers}, as the adapter sets it), each lane "
+                     f"both lanes (writers: {writers}, as the adapter or --writers sets it), each lane "
                      f"within its slots. They build and run the tree, and separate copies "
                      f"still share ports, caches and credentials, so this is the operator's "
                      f"claim that those do not collide; the report prints it.")
     else:
-        stated = "" if writers_stated else ", the default; set writers to change it"
+        stated = "" if writers_stated else ", the default; set writers or pass --writers to change it"
         lines.append(f"Write-capable units ({kinds}) run one at a time across both lanes "
                      f"(writers: 1{stated}), whatever the slots say: they build and run the "
                      f"tree, and separate copies still share ports, caches and credentials.")
