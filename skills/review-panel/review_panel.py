@@ -160,6 +160,10 @@ def require_python(min_major: int = 3, min_minor: int = 10, *,
 # says when it applied one; a default applied silently in the engine would make a job file
 # that does not say what ran.
 PARTITION_MODES = frozenset({"file", "subject"})
+# How each area's verified candidates become sites: a clustering unit per area, or the
+# engine's own rule (see :func:`code_clusters`). In name order, which is how a refusal lists them.
+GROUPING_MODES = ("code", "model")
+GROUPING_CODE = "code"
 MIN_LENSES = 2
 # Paths and directory prefixes, never shell globs: glob semantics differ across shells and
 # platforms, and a `[` that is a character class on one host is a literal on another.
@@ -183,7 +187,17 @@ _JOB_REQUIRED_KEYS = ("problem", "root", "exclude", "partition", "lenses")
 # `support` names files outside the review that the snapshot carries so a test can run there:
 # copied, listed, and read by no reader. The job names them because any worker may open
 # anything in the snapshot, so nothing beyond the review goes in without the job saying so.
-_JOB_OPTIONAL_KEYS = ("files", "coverage", "questions", "test_patches", "support")
+# `execution` is `false` where the job wants no code from the reviewed tree run: no capability
+# probe, no reproduction, every verifier a reading. Untrusted mode asks the same of the
+# workers for a different reason; this one is the owner choosing speed over runs, and the
+# report says which. Absent means code may run.
+# `grouping` is `"code"` where the engine, not a model, groups each area's verified
+# candidates into sites, and no merge or merge-check round runs. Absent means `"model"`.
+# `untrusted` is `true` where the job reviews code its owner did not write, such as another
+# person's pull request: `plan` refuses it unless the run is untrusted, so forgetting the
+# flag stops the run before any worker starts in the tree. Absent means the flag decides.
+_JOB_OPTIONAL_KEYS = ("files", "coverage", "questions", "test_patches", "support",
+                      "execution", "grouping", "untrusted")
 _JOB_KEYS_FILE = frozenset((*_JOB_REQUIRED_KEYS, *_JOB_OPTIONAL_KEYS))
 _JOB_KEYS_SUBJECT = frozenset((*_JOB_REQUIRED_KEYS, *_JOB_OPTIONAL_KEYS, "areas"))
 _AREA_REQUIRED_KEYS = ("name", "paths")
@@ -251,6 +265,12 @@ class Job:
     test_patches: TestPatchSetting | None = None
     # Paths and prefixes, normalized; copied into the snapshot beside the review, never read.
     support: tuple[str, ...] = ()
+    # ``None`` where the job said nothing, which reads as true: code from the tree may run.
+    execution: bool | None = None
+    # ``None`` where the job said nothing, which reads as ``"model"``.
+    grouping: str | None = None
+    # ``True`` where the job may run only untrusted; ``None`` or ``False`` leave it to the run.
+    untrusted: bool | None = None
 
 
 def is_prefix(entry: str) -> bool:
@@ -628,6 +648,33 @@ def load_job(path: str | Path) -> Job:
     questions = _parse_text(obj["questions"], "questions") if "questions" in obj else None
     test_patches = _parse_test_patches(obj["test_patches"]) if "test_patches" in obj else None
     support = _parse_support(obj) if "support" in obj else ()
+    execution = obj.get("execution")
+    if "execution" in obj and not isinstance(execution, bool):
+        raise JobError(
+            f"field 'execution' must be true or false (found {type(execution).__name__}); "
+            f"false runs no code from the reviewed tree, and leaving it out lets code run")
+    grouping = obj.get("grouping")
+    if "grouping" in obj and grouping not in GROUPING_MODES:
+        raise JobError(
+            f"field 'grouping' must be one of: {', '.join(GROUPING_MODES)} (found "
+            f"{grouping!r}); \"code\" groups each area's candidates without a model and "
+            f"runs no merge round, and leaving it out means \"model\"")
+    untrusted = obj.get("untrusted")
+    if "untrusted" in obj and not isinstance(untrusted, bool):
+        raise JobError(
+            f"field 'untrusted' must be true or false (found {type(untrusted).__name__}); "
+            f"true lets the job run only in untrusted mode")
+    # Untrusted runs nothing, as execution off does, so the job could load and never plan.
+    if untrusted is True and test_patches is not None and test_patches.mode == "on":
+        raise JobError(
+            "field 'test_patches' is on and field 'untrusted' is true; a failing test counts "
+            "only once it has been run, and an untrusted run runs nothing from the tree, so "
+            "set test_patches to {\"mode\": \"off\"}")
+    if execution is False and test_patches is not None and test_patches.mode == "on":
+        raise JobError(
+            "field 'test_patches' is on and field 'execution' is false; a failing test "
+            "counts only once it has been run, so set test_patches to {\"mode\": \"off\"} "
+            "or leave execution out")
 
     areas: tuple[Area, ...] = ()
     if partition == "subject":
@@ -649,6 +696,7 @@ def load_job(path: str | Path) -> Job:
         path=job_path, problem=problem, root=root, exclude=exclude,
         partition=partition, lenses=lenses, areas=areas, files=files,
         coverage=coverage, questions=questions, test_patches=test_patches, support=support,
+        execution=execution, grouping=grouping, untrusted=untrusted,
     )
 
 
@@ -1040,9 +1088,15 @@ _GIT_LOCATION_VARIABLES = frozenset({
 })
 
 
+# Every transport refused, whatever the repository's config says: a per-protocol
+# `protocol.<name>.allow=always` there outranks `protocol.allow=never`, and this variable
+# outranks both. `none` names no protocol; an empty value is not kept on every platform.
+_GIT_NO_TRANSPORT = {"GIT_ALLOW_PROTOCOL": "none"}
+
+
 def _git_environment() -> dict[str, str]:
-    return {name: value for name, value in os.environ.items()
-            if name.upper() not in _GIT_LOCATION_VARIABLES}
+    return {**{name: value for name, value in os.environ.items()
+               if name.upper() not in _GIT_LOCATION_VARIABLES}, **_GIT_NO_TRANSPORT}
 
 
 def _git_entries(root: Path, *, tracked_only: bool = False) -> list[str] | None:
@@ -1111,8 +1165,16 @@ def _git_entries(root: Path, *, tracked_only: bool = False) -> list[str] | None:
 # somebody's repository. This engine copies the tree into `snapshot/` precisely so it
 # never touches the original, and an inspection that mutates what it inspects is not one.
 #
+# The last three keep the repository's own config from starting a program: an fsmonitor
+# hook runs on every listing, a signature check runs gpg's configured program on `show`,
+# and a missing object in a partial clone is fetched through a transport such as
+# `core.sshCommand` (`_GIT_NO_TRANSPORT` closes that fully). None changes an answer this
+# engine reads; it never fetches.
+#
 # `-c` is git's OWN option and is ignored after the subcommand, so these lead the argv.
-_GIT_QUIET_HOUSEKEEPING = ("-c", "gc.auto=0", "-c", "maintenance.auto=false")
+_GIT_QUIET_HOUSEKEEPING = ("-c", "gc.auto=0", "-c", "maintenance.auto=false",
+                           "-c", "core.fsmonitor=false", "-c", "log.showSignature=false",
+                           "-c", "protocol.allow=never")
 
 
 def _git_argv(root: str | Path, *rest: str) -> list[str]:
@@ -1148,8 +1210,12 @@ def _run_git(argv: Sequence[str], env: dict[str, str]):
         return None
 
 
-def _git_commit(root: Path) -> Commit:
+def _git_commit(root: Path, *, untrusted: bool = False) -> Commit:
     """Ask git which commit ``root``'s work tree stands at, and whether it is dirty.
+
+    ``untrusted`` leaves the second question unasked and ``dirty`` unknown: ``status``
+    runs any clean filter the repository's config names on each changed file, and no
+    flag turns filters off.
 
     Never raises: every failure is a state instead. A tree outside a repository is an
     ordinary job, and the report's snippets have to say which of these they came from —
@@ -1173,11 +1239,13 @@ def _git_commit(root: Path) -> Commit:
     # Both flags pinned rather than left to the tree's own configuration: with
     # ``status.showUntrackedFiles=no``, or submodule changes configured away, the same
     # dirty tree reports clean and the record says a commit carries bytes no commit has.
-    status = _run_git(_git_argv(root, "status", "--porcelain", "-z",
-                                "--untracked-files=all", "--ignore-submodules=none"), env)
-    if status is None or status.returncode != 0:
-        return Commit(state="unreadable")
-    dirty = bool(status.stdout.strip())
+    dirty = None
+    if not untrusted:
+        status = _run_git(_git_argv(root, "status", "--porcelain", "-z",
+                                    "--untracked-files=all", "--ignore-submodules=none"), env)
+        if status is None or status.returncode != 0:
+            return Commit(state="unreadable")
+        dirty = bool(status.stdout.strip())
     # ``--verify`` and the ``^{commit}`` peel, because plain ``rev-parse HEAD`` falls back
     # to reading its argument as a path name: an unborn repository holding a work-tree file
     # called ``HEAD`` exits zero, and the record then claims a commit spelled "HEAD".
@@ -1692,7 +1760,7 @@ def _read_measuring(path: Path, rel: str, sink=None) -> FileEntry:
     return FileEntry(path=rel, bytes=size, lines=lines, sha256=digest.hexdigest())
 
 
-def measure_files(job: Job, listing: Listing) -> Inventory:
+def measure_files(job: Job, listing: Listing, *, untrusted: bool = False) -> Inventory:
     """Measure every listed file and digest the whole, without writing anything, then ask
     git the two questions only this stage can answer: which commit the tree stands at, and
     how the reviewed set and the repository's tracked set differ.
@@ -1710,7 +1778,7 @@ def measure_files(job: Job, listing: Listing) -> Inventory:
     return Inventory(
         source=listing.source, files=entries, skipped=listing.skipped,
         excluded=listing.excluded, tree_sha256=tree.hexdigest(),
-        commit=_git_commit(job.root),
+        commit=_git_commit(job.root, untrusted=untrusted),
         coverage=_coverage(job.root, listing.files),
         context=_measure_context(job.root, listing.context, listing.files),
         support=listing.support,
@@ -2358,8 +2426,71 @@ AUDITORS = len(LANES)
 # --------------------------------------------------------------------------- #
 # run format and limits
 # --------------------------------------------------------------------------- #
-def write_run_format(rundir: Path) -> None:
-    write_json(rundir / RUN_FORMAT_FILE_NAME, {"format": RUN_FORMAT})
+def write_run_format(rundir: Path, *, untrusted: bool = False,
+                     execution_off: bool = False) -> None:
+    # Each key only where it departs from the default: an absent key reads as the default,
+    # so a trusted run that may execute records the format alone.
+    write_json(rundir / RUN_FORMAT_FILE_NAME,
+               {"format": RUN_FORMAT, **({UNTRUSTED_KEY: True} if untrusted else {}),
+                **({EXECUTION_KEY: False} if execution_off else {})})
+
+
+# Untrusted mode: a review of code its operator does not trust runs none of that code. It is
+# chosen at plan time and recorded in `run-format.json`, which nothing rewrites, so every
+# later stage reads the same answer and a resume cannot drop it.
+UNTRUSTED_KEY = "untrusted"
+UNTRUSTED_REASON = "untrusted mode runs no code from the reviewed tree"
+
+
+def read_untrusted(rundir: Path) -> bool:
+    """Whether ``plan`` recorded this run as untrusted. A record that holds the key with any
+    value but ``true`` or ``false`` is refused: read as absent, it would make a run that was
+    planned not to execute anything into one that may."""
+    path = rundir / RUN_FORMAT_FILE_NAME
+    if _lstat_or_absent(path, RUN_FORMAT_FILE_NAME, RunDirError) is None:
+        return False
+    doc = _read_run_json(rundir, RUN_FORMAT_FILE_NAME)
+    value = doc.get(UNTRUSTED_KEY, False) if isinstance(doc, dict) else None
+    if not isinstance(value, bool):
+        raise RunDirError(f"{path} records {UNTRUSTED_KEY} as {value!r}; it is true or "
+                          f"false, and a run cannot be read as trusted on a damaged record")
+    return value
+
+
+# Execution off: the job asked that no code from the reviewed tree run. Recorded at plan
+# time beside the untrusted key and read the same way, so every later stage and the driver
+# read one answer, and a resume cannot turn it back on.
+EXECUTION_KEY = "execution"
+EXECUTION_OFF_REASON = "execution is off for this job"
+
+
+def read_execution_off(rundir: Path) -> bool:
+    """Whether ``plan`` recorded this run's job as turning execution off. A value other than
+    ``false`` under the key is refused, as :func:`read_untrusted` refuses one: read as
+    absent, it would let code run in a run planned not to run any."""
+    path = rundir / RUN_FORMAT_FILE_NAME
+    if _lstat_or_absent(path, RUN_FORMAT_FILE_NAME, RunDirError) is None:
+        return False
+    doc = _read_run_json(rundir, RUN_FORMAT_FILE_NAME)
+    if not isinstance(doc, dict):
+        raise RunDirError(f"{path} is not a JSON object")
+    if EXECUTION_KEY not in doc:
+        return False
+    if doc[EXECUTION_KEY] is not False:
+        raise RunDirError(f"{path} records {EXECUTION_KEY} as {doc[EXECUTION_KEY]!r}; it is "
+                          f"false or absent, and a run cannot be read as executing on a "
+                          f"damaged record")
+    return True
+
+
+def no_run_reason(rundir: Path) -> str | None:
+    """Why no code from the reviewed tree runs in this run, or ``None`` where code may.
+    Untrusted mode first: where both hold, the stronger reason is the one to give."""
+    if read_untrusted(rundir):
+        return UNTRUSTED_REASON
+    if read_execution_off(rundir):
+        return EXECUTION_OFF_REASON
+    return None
 
 
 def read_run_format(rundir: Path) -> int | None:
@@ -4100,7 +4231,8 @@ def auditor_plan_of_snapshot(inventory: dict, declined: bool = False) -> Auditor
                          declined)
 
 
-def assign_units(areas: Sequence[PlannedArea], *, auditors: bool = True) -> tuple[Unit, ...]:
+def assign_units(areas: Sequence[PlannedArea], *, auditors: bool = True,
+                 probe: bool = True) -> tuple[Unit, ...]:
     """One reader per (area, lens), the lenses dealt to the lanes in turn, then one auditor
     per lane for each area the plan marked audited — where there is a question to put to
     them at all — and one capability probe. Reader and auditor counts are both derived here
@@ -4119,8 +4251,11 @@ def assign_units(areas: Sequence[PlannedArea], *, auditors: bool = True) -> tupl
                               area=area.id, lane=lane, lens=None))
     # Exactly one probe, whatever the partition: the question it answers is about the tree,
     # not about an area, so a second would ask the same thing twice. It takes the first lane
-    # because some lane has to run it and nothing about the answer depends on which.
-    units.append(Unit(id=PROBE_UNIT_ID, kind=PROBE_KIND, area=None, lane=LANES[0], lens=None))
+    # because some lane has to run it and nothing about the answer depends on which. None in
+    # untrusted mode, because finding out whether a tree builds means building it.
+    if probe:
+        units.append(Unit(id=PROBE_UNIT_ID, kind=PROBE_KIND, area=None, lane=LANES[0],
+                          lens=None))
     return tuple(units)
 
 
@@ -4346,7 +4481,8 @@ def measure_payload(text: str) -> tuple[int, int]:
 
 
 def write_units(rundir: Path, job: Job, inventory: Inventory, areas: Sequence[PlannedArea],
-                companions: Companions | None = None) -> tuple[Unit, ...]:
+                companions: Companions | None = None, *,
+                untrusted: bool = False) -> tuple[Unit, ...]:
     """Write ``units/<id>/payload.md`` and ``schema.json`` for every unit, then
     ``units.json`` listing them with lane, lens and area. A unit carries the schema its own
     kind answers against: the readers and the auditors the reader schema, the probe its own.
@@ -4356,7 +4492,8 @@ def write_units(rundir: Path, job: Job, inventory: Inventory, areas: Sequence[Pl
     if companions is None:
         companions = load_companions()
     auditors = auditor_plan_of(inventory, job.coverage is False)
-    units = assign_units(areas, auditors=auditors.dispatch)
+    units = assign_units(areas, auditors=auditors.dispatch,
+                         probe=not untrusted and job.execution is not False)
     by_id = {area.id: area for area in areas}
     # Rendered before the first directory is made: the payloads that can refuse — an
     # auditor's, over the ceiling — then leave nothing behind. An area's two auditors get
@@ -4591,6 +4728,10 @@ PROBE_UNKNOWN_WORD = "unknown"
 # The affirmative answer, named rather than spelled at each use: the report compares against
 # it to notice a capability the work never got to use.
 PROBE_YES_WORD = "yes"
+# The probe's state in an untrusted run, which plans none: not a unit that failed or went
+# missing, but a question nobody was allowed to ask. Carried through the route record into
+# the report and the fix brief, which is how both come to say that nothing was run.
+PROBE_NOT_RUN = "not run"
 # What the payload tells a verifier about the reader's quotation. A differing quote is the
 # one that changes what the verifier should do first, so it says so and says what the engine
 # did NOT do about it.
@@ -5898,7 +6039,8 @@ def _parse_test(raw: object, field: str, candidate: str, status: str,
 
 
 def _parse_verdict(raw: object, field: str, batch: dict[str, bool],
-                   asks: str = DEFECT_ASKS, asked: AskedTests | None = None) -> Verdict:
+                   asks: str = DEFECT_ASKS, asked: AskedTests | None = None,
+                   untrusted: bool = False) -> Verdict:
     """One verdict, against the vocabulary and the rules of the question its batch put.
 
     ``asks`` chooses both. A defect verdict and a coverage verdict are answers to different
@@ -5961,6 +6103,21 @@ def _parse_verdict(raw: object, field: str, batch: dict[str, bool],
             raw.get(NEEDS_FILES_KEY), f"{field}.{NEEDS_FILES_KEY}")
     except ResultError as exc:
         raise ResultError(f"{exc} (candidate {candidate})") from None
+    # Untrusted mode: no verifier had a tool that runs anything, so a claim of a run is not a
+    # result, and a proposed reproduction obliges no run, since none may happen.
+    if untrusted:
+        if status == "reproduced":
+            raise ResultError(
+                f"'{field}' ({candidate}) is reproduced, and this run runs no code from "
+                f"the reviewed tree; judge it "
+                f"by reading, or report it unresolved")
+        if evidence is not None and evidence.get(RUN_KIND_KEY) != "documentary":
+            raise ResultError(
+                f"'{field}' ({candidate}) carries evidence whose {RUN_KIND_KEY} is "
+                f"{evidence.get(RUN_KIND_KEY)!r}, and this run runs no code from the "
+                f"reviewed tree; only a documentary "
+                f"search stands beside a reading here")
+        batch = {**batch, candidate: False}
     if asks == DEFECT_ASKS:
         # The acceptance rules. Rule 4 of the sweep: a claim that can be run is run, and no
         # evidence means unresolved — never "confirmed by reading".
@@ -6088,7 +6245,8 @@ def _candidate_of(raw: object) -> str | None:
 
 
 def parse_verifier_result(obj: object, unit_id: str, batch: dict[str, bool],
-                          asks: str = DEFECT_ASKS, *, asked: AskedTests | None = None
+                          asks: str = DEFECT_ASKS, *, asked: AskedTests | None = None,
+                          untrusted: bool = False
                           ) -> tuple[tuple[Verdict, ...], tuple[str, ...]]:
     """Strictly parse one verification result, returning its verdicts and the rejections.
 
@@ -6127,7 +6285,7 @@ def parse_verifier_result(obj: object, unit_id: str, batch: dict[str, bool],
         for i, item in enumerate(obj["verdicts"]):
             field = f"verdicts[{i}]"
             try:
-                verdicts.append(_parse_verdict(item, field, batch, asks, asked))
+                verdicts.append(_parse_verdict(item, field, batch, asks, asked, untrusted))
                 continue
             except ResultError as exc:
                 named = _candidate_of(item)
@@ -6394,6 +6552,9 @@ def _read_probe_result(rundir: Path, units: Sequence[dict]) -> Probe:
     # directory this engine did not write, and the answer to give there is still an answer
     # rather than a stop: nothing downstream is safer for the report having refused.
     planned = [unit for unit in units if unit.get("kind") == PROBE_KIND]
+    reason = no_run_reason(rundir) if not planned else None
+    if reason is not None:
+        return Probe(PROBE_UNIT_ID, PROBE_NOT_RUN, reason, None, None, None)
     if not planned:
         return Probe(PROBE_UNIT_ID, UNIT_MISSING,
                      f"{UNITS_FILE_NAME} lists no {PROBE_KIND} unit", None, None, None)
@@ -6451,6 +6612,22 @@ def _probe_section(probe: Probe) -> list[str]:
     would be repeated into every batch, where it instructs nobody: what a verifier acts on
     is the answer, the command that produced it and the probe's own summary. The full output
     stays in the unit's ``result.json`` for whatever reads the run directory next."""
+    if probe.state == PROBE_NOT_RUN:
+        # Above the candidates, and saying that it overrides the brief: the brief's rule is
+        # to run a claim that can be run, and in this run nothing can.
+        return [PROBE_HEADING,
+                (f"\nThis review runs in untrusted mode: {UNTRUSTED_REASON}, by you or by "
+                 f"anybody else." if probe.reason == UNTRUSTED_REASON else
+                 f"\nThis review runs no code from the reviewed tree: {probe.reason}.")
+                + f" **Run nothing.** If you have a shell, use it only to read and "
+                f"search files, and never to build, test or execute anything in the tree. "
+                f"This overrides every rule in your brief that says to run something.\n\n"
+                f"- Judge every candidate by reading, a candidate that carries a proposed "
+                f"reproduction included: `confirmed_by_reading` or `refuted` from the "
+                f"lines and what they depend on, or `unresolved` with `needs_a_run` where "
+                f"only a run would settle it.\n"
+                f"- Never `reproduced`, and no evidence whose `run_kind` is `executed`: "
+                f"nothing was executed, and the engine refuses both.\n"]
     out = [PROBE_HEADING, "\nWhat a separate unit found out about this tree before your batch was "
                           "built, by trying it. It read no code for defects and raised no finding.\n\n"]
     if probe.state != UNIT_COMPLETE:
@@ -6662,6 +6839,12 @@ def _read_job(rundir: Path) -> dict:
             raise TypeError("questions")
         if "support" in doc and not isinstance(doc["support"], list):
             raise TypeError("support")
+        if "execution" in doc and not isinstance(doc["execution"], bool):
+            raise TypeError("execution")
+        if "grouping" in doc and doc["grouping"] not in GROUPING_MODES:
+            raise TypeError("grouping")
+        if "untrusted" in doc and not isinstance(doc["untrusted"], bool):
+            raise TypeError("untrusted")
         # Every stage after `plan` reads the switch from this copy and carries it into the
         # verifier payloads, so it is held to the job file's own rules, by the job file's
         # own parser: a copy `load_job` would refuse is never read as some other setting.
@@ -7331,6 +7514,9 @@ class Clustering:
 
     clusters: tuple[Cluster, ...]
     ungrouped: tuple[Ungrouped, ...]
+    # The (area, question) lanes the engine grouped itself under the job's `grouping: "code"`,
+    # with the summary the report gives for each. Empty in a run grouped by model.
+    by_code: tuple[tuple[str, str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -7750,7 +7936,9 @@ def check_clustering(candidates: Sequence[dict], units: Sequence[dict]) -> None:
 
 
 def build_clusters(candidates: Sequence[dict], units: Sequence[dict],
-                   states: Sequence[ClusterState]) -> Clustering:
+                   states: Sequence[ClusterState],
+                   code: Mapping[tuple[str, str], Sequence[Sequence[str]]] | None = None,
+                   ) -> Clustering:
     """Every candidate in exactly one cluster, whatever came back.
 
     Where an area's unit is complete its grouping is used; where it failed, never landed or
@@ -7782,10 +7970,24 @@ def build_clusters(candidates: Sequence[dict], units: Sequence[dict],
     asked = {question: i for i, question in enumerate(ASKS)}
     rows: list[tuple[str, tuple[str, ...], str, str | None, bool, str]] = []
     ungrouped: list[Ungrouped] = []
+    by_code: list[tuple[str, str, str]] = []
     for lane in sorted(by_area, key=lambda k: (k[0], asked[k[1]])):
         area, question = lane
         suffix = COVERAGE_BATCH_SUFFIX if question == COVERAGE_ASKS else ""
         listed = units_of.get(lane)
+        if not listed and code is not None and lane in code:
+            held = {cand["id"] for cand in by_area[lane]}
+            groups = [tuple(sorted(g)) for g in code[lane]]
+            if sorted(cid for g in groups for cid in g) != sorted(held):
+                raise RunDirError(
+                    f"{CODE_CLUSTERS_FILE_NAME} does not hold {area}{suffix}'s candidates "
+                    f"each exactly once; it is not the engine's")
+            rows += [(area, g, consequence_of[g[0]], None, True, question) for g in groups]
+            merged = sum(len(g) - 1 for g in groups)
+            linked = linked_count(by_area[lane])
+            by_code.append((area, question, CODE_GROUPED_SUMMARY.format(
+                merged=_plural(merged, "duplicate"), linked=_plural(linked, "candidate"))))
+            continue
         if not listed:
             ungrouped.append(Ungrouped(
                 area=area, unit=f"{CLUSTER_UNIT_PREFIX}{area}{suffix}", state=UNIT_MISSING,
@@ -7820,7 +8022,139 @@ def build_clusters(candidates: Sequence[dict], units: Sequence[dict],
         for n, (area, members, consequence, split_reason, grouped, question)
         in enumerate(rows, 1)
     )
-    return Clustering(clusters=clusters, ungrouped=tuple(ungrouped))
+    return Clustering(clusters=clusters, ungrouped=tuple(ungrouped), by_code=tuple(by_code))
+
+
+# --------------------------------------------------------------------------- #
+# grouping by code — exact duplicates merge, overlapping claims are only linked
+# --------------------------------------------------------------------------- #
+# Where the job sets `grouping: "code"`, the engine forms sites itself and a clusterer runs
+# only for an area dense with overlapping claims. The rule is narrow on purpose: nearness is
+# never a reason to merge (references/clusterer.md), because two findings a few lines apart
+# are often two defects, and a wrong merge deletes one of them from the report. A duplicate
+# costs a reader a few seconds.
+CODE_CLUSTERS_FILE_NAME = "code-clusters.json"
+# An area's clusterer runs only where at least this many of its standing candidates overlap
+# another standing candidate with a different claim. Below it the engine keeps the
+# candidates apart and shows their overlap as links, which costs a reader little; a model is
+# worth its time only where enough different claims overlap to need their causes compared.
+CODE_CLUSTER_THRESHOLD = 8
+CODE_GROUPED_SUMMARY = ("Grouped by the engine, not a model: candidates merged only where "
+                        "they name the same file, overlapping lines and the same claim; "
+                        "{merged} merged, {linked} linked as possibly the same defect.")
+
+
+def _claim_text(text: str | None) -> str:
+    """A claim compared as words: case, punctuation and spacing do not make two claims."""
+    return " ".join(re.sub(r"[^\w]+", " ", (text or "").lower()).split())
+
+
+def _overlap(a: dict, b: dict) -> bool:
+    return (a["file"] == b["file"] and a["line_start"] <= b["line_end"]
+            and b["line_start"] <= a["line_end"])
+
+
+def same_claim(a: dict, b: dict) -> bool:
+    """Whether ``a`` and ``b`` are exact duplicates: one file, overlapping lines, and either
+    the same failure as words or the same quoted lines with the same consequence. Nothing
+    weaker merges."""
+    if not _overlap(a, b):
+        return False
+    if _claim_text(a["failure"]) and _claim_text(a["failure"]) == _claim_text(b["failure"]):
+        return True
+    ra, rb = a["raised_by"][0], b["raised_by"][0]
+    quote_a, quote_b = _claim_text(ra.get("quote")), _claim_text(rb.get("quote"))
+    return (bool(quote_a) and quote_a == quote_b
+            and _claim_text(ra["consequence"]) == _claim_text(rb["consequence"]))
+
+
+def code_groups(candidates: Sequence[dict]) -> dict[tuple[str, str], list[list[str]]]:
+    """Each (area, question)'s candidates as groups of exact duplicates, each group sorted,
+    singletons included, so every candidate is in exactly one group."""
+    keyed: dict[tuple[str, str], list[dict]] = {}
+    for cand in candidates:
+        keyed.setdefault((cand["area"], asks_of(cand)), []).append(cand)
+    out: dict[tuple[str, str], list[list[str]]] = {}
+    for lane, held in keyed.items():
+        # Each candidate joins the first group whose every member it duplicates, never one
+        # it reaches through a chain: A same as B and B same as C does not make A same as C.
+        groups: list[list[dict]] = []
+        for cand in sorted(held, key=lambda c: c["id"]):
+            home = next((g for g in groups if all(same_claim(cand, m) for m in g)), None)
+            if home is None:
+                groups.append([cand])
+            else:
+                home.append(cand)
+        out[lane] = sorted(sorted(c["id"] for c in g) for g in groups)
+    return out
+
+
+def linked_count(candidates: Sequence[dict]) -> int:
+    """How many of ``candidates`` overlap another of them with a different claim."""
+    linked: set[str] = set()
+    for i, a in enumerate(candidates):
+        for b in candidates[i + 1:]:
+            if _overlap(a, b) and not same_claim(a, b):
+                linked |= {a["id"], b["id"]}
+    return len(linked)
+
+
+def model_clustered_lanes(candidates: Sequence[dict], standing: frozenset[str],
+                          threshold: int = CODE_CLUSTER_THRESHOLD) -> frozenset[tuple[str, str]]:
+    """The (area, question) lanes dense enough with overlapping claims among their
+    ``standing`` candidates — those no verifier refuted — that a clusterer is asked."""
+    keyed: dict[tuple[str, str], list[dict]] = {}
+    for cand in candidates:
+        if cand["id"] in standing:
+            keyed.setdefault((cand["area"], asks_of(cand)), []).append(cand)
+    return frozenset(lane for lane, held in keyed.items() if linked_count(held) >= threshold)
+
+
+def grouped_by_code(job: Job | Mapping[str, object]) -> bool:
+    """Whether the job asked the engine, not a model, to group candidates into sites."""
+    value = job.grouping if isinstance(job, Job) else job.get("grouping")
+    return value == GROUPING_CODE
+
+
+def write_code_clusters(rundir: Path, candidates: Sequence[dict],
+                        model_lanes: frozenset[tuple[str, str]]) -> None:
+    """Record the engine's groups for every lane no clusterer is asked about."""
+    groups = code_groups(candidates)
+    write_json(rundir / CODE_CLUSTERS_FILE_NAME, {
+        "threshold": CODE_CLUSTER_THRESHOLD,
+        "lanes": [{"area": area, "asks": asks, "groups": groups[(area, asks)]}
+                  for area, asks in sorted(groups) if (area, asks) not in model_lanes],
+    })
+
+
+def read_code_clusters(rundir: Path) -> dict[tuple[str, str], list[list[str]]] | None:
+    """The engine's recorded groups by lane, or ``None`` in a run grouped by model."""
+    path = rundir / CODE_CLUSTERS_FILE_NAME
+    if _lstat_or_absent(path, CODE_CLUSTERS_FILE_NAME, RunDirError) is None:
+        return None
+    doc = _read_run_json(rundir, CODE_CLUSTERS_FILE_NAME)
+    try:
+        return {(row["area"], row["asks"]): [list(g) for g in row["groups"]]
+                for row in doc["lanes"]}
+    except (TypeError, KeyError) as exc:
+        raise RunDirError(f"{path} is not the engine's: {exc}") from None
+
+
+def code_links(spans: Mapping[str, tuple[str, Sequence[dict]]]) -> dict[str, list[str]]:
+    """Each defect's "may be the same defect" list. ``spans`` maps a defect id to its kind
+    and the candidates of its sites; two defects of one kind are linked where a candidate of
+    each names the same file over overlapping lines. Pairwise and never transitive: A beside
+    B and B beside C does not put A beside C."""
+    ids = list(spans)
+    out: dict[str, list[str]] = {did: [] for did in ids}
+    for i, a in enumerate(ids):
+        for b in ids[i + 1:]:
+            if spans[a][0] != spans[b][0]:
+                continue
+            if any(_overlap(x, y) for x in spans[a][1] for y in spans[b][1]):
+                out[a].append(b)
+                out[b].append(a)
+    return out
 
 
 class GroupingError(ReviewPanelError):
@@ -8376,11 +8710,14 @@ def write_merge(rundir: Path, units_doc: dict, units: Sequence[MergeUnit],
         raise
 
 
-def merge_summary(units: Sequence[MergeUnit], clustering: Clustering) -> str:
+def merge_summary(units: Sequence[MergeUnit], clustering: Clustering,
+                  by_code: bool = False) -> str:
     out = [f"{_plural(len(clustering.clusters), 'site')} to merge"]
     for unit in units:
         out.append(f"  {unit.id}  {_plural(len(unit.sites), 'site')}  lane {unit.lane}")
-    if not units:
+    if not units and by_code:
+        out.append("  no merge unit: the job groups by code, which merges no sites")
+    elif not units:
         out.append("  no merge unit: the run has fewer than two sites")
     elif len(units) > 1:
         out.append("  over the merge ceiling: batched by directory, and merges across "
@@ -11579,6 +11916,9 @@ WHAT_GOES_WRONG_LABEL = "What goes wrong."
 FIX_LABEL = "Fix."
 TEST_FIRST_LABEL = "Test that should fail first."
 RELATED_LABEL = "Related."
+MAY_BE_SAME_LABEL = "May be the same defect as:"
+MAY_BE_SAME_NOTE = ("overlapping lines in the same file with a different claim; the engine "
+                    "kept them apart rather than risk merging two defects into one")
 # What the synthesis round said is particular to one site of a defect of several.
 SITE_NOTE_LABEL = "At this site."
 # The fourth prose part, and the only one an UNRESOLVED defect has that an established one
@@ -12143,6 +12483,7 @@ def read_verification_results(rundir: Path, batches: Sequence[dict],
     run's test ask from :func:`asked_tests`, with no default so no stage can forget it.
     """
     states: list[VerificationState] = []
+    untrusted = no_run_reason(rundir) is not None
     for unit in batches:
         state, payload = _read_unit_file(rundir, unit["id"])
         if state == UNIT_MISSING and unit.get("dispatch") is False:
@@ -12162,7 +12503,7 @@ def read_verification_results(rundir: Path, batches: Sequence[dict],
         try:
             verdicts, rejected = parse_verifier_result(payload, unit["id"], batch,
                                                        unit.get("asks", DEFECT_ASKS),
-                                                       asked=asked)
+                                                       asked=asked, untrusted=untrusted)
         except ResultError as exc:
             states.append(VerificationState(unit["id"], UNIT_FAILED, str(exc), ()))
             continue
@@ -12510,9 +12851,17 @@ def _clustering_records(candidates: Sequence[dict], clustering: Clustering,
     unlisted = {(entry.area, entry.asks): entry for entry in clustering.ungrouped
                 if entry.unit not in read}
     asked = {question: i for i, question in enumerate(ASKS)}
+    coded = {(area, asks): summary for area, asks, summary in clustering.by_code}
     out: list[dict] = []
     for lane in sorted({(cand["area"], asks_of(cand)) for cand in candidates},
                        key=lambda k: (k[0], asked[k[1]])):
+        if lane in coded:
+            suffix = COVERAGE_BATCH_SUFFIX if lane[1] == COVERAGE_ASKS else ""
+            out.append({"area": lane[0], "asks": lane[1],
+                        "unit": f"{CLUSTER_UNIT_PREFIX}{lane[0]}{suffix}", "listed": False,
+                        "state": UNIT_COMPLETE, "reason": None, "summary": coded[lane],
+                        "by_code": True})
+            continue
         # build_clusters made an Ungrouped entry for exactly the units that did not come
         # back usable, so its words are reused rather than derived a second time here.
         for state in states_of.get(lane) or (None,):
@@ -12677,7 +13026,7 @@ def build_findings(dispatch: DispatchRecord, candidates: Sequence[dict],
                    grouping: Sequence[Sequence[str]] | None = None,
                    merge: dict | None = None,
                    merge_check: dict | None = None,
-                   tests_asked: bool = False) -> Findings:
+                   tests_asked: bool = False, links: bool = False) -> Findings:
     """Every qualifier a rendering can show, carried as its own field.
 
     The severity rule the report ranks by is applied once, here: the verifier's revision
@@ -12864,6 +13213,13 @@ def build_findings(dispatch: DispatchRecord, candidates: Sequence[dict],
         else:
             together[defect.id] = synthesis.batch_of.get(defect.id)
     rule = LEGACY_CROSS_REF_RULE if legacy else CROSS_REF_RULE
+    # A run grouped by code merges only exact duplicates, so overlapping claims it kept apart
+    # are shown beside each other instead. Computed only there: in a run grouped by model a
+    # clusterer already decided which claims are one defect, so its record has no
+    # `may_be_same_as` field.
+    linked = code_links({defect.id: (defect.asks, [by_id[cid] for sid in defect.sites
+                                                   for cid in site_by_id[sid]["members"]])
+                         for defect in defects}) if links else {}
     rolled: list[dict] = []
     for defect in defects:
         judged = synthesis.assignments.get(defect.id) if synthesis is not None else None
@@ -12892,6 +13248,7 @@ def build_findings(dispatch: DispatchRecord, candidates: Sequence[dict],
             # stated connection failed.
             "cross_references": kept_refs,
             "dropped_cross_references": dropped_refs,
+            **({"may_be_same_as": linked[defect.id]} if links else {}),
         })
     # Split last, on the one field that says which ladder each is on, so everything above
     # is computed once for both. Every consumer of ``candidates``, ``sites`` and ``defects``
@@ -14634,6 +14991,8 @@ def _entry_record(defect: dict, site_of: dict, by_id: dict) -> dict:
         "id": defect["id"], "title": _title(defect), "consequence": defect["consequence"],
         "work": work, "judged": judged, "sites": list(defect["sites"]),
         "cross_references": list(defect["cross_references"]),
+        **({"may_be_same_as": list(defect["may_be_same_as"])}
+           if "may_be_same_as" in defect else {}),
         "site_notes": dict(defect["site_notes"]),
         "what_goes_wrong": defect["what_goes_wrong"] if judged else None,
         "fix": defect["fix"] if judged else None,
@@ -14732,6 +15091,10 @@ def _render_entry(defect: dict, site_records: dict, parts_of: dict, level: int,
         out.append(f"- **{RELATED_LABEL}** "
                    + ", ".join(f"[{did}](#{did})" for did in defect["cross_references"])
                    + "\n")
+    if defect.get("may_be_same_as"):
+        out.append(f"- **{MAY_BE_SAME_LABEL}** "
+                   + ", ".join(f"[{did}](#{did})" for did in defect["may_be_same_as"])
+                   + f" ({MAY_BE_SAME_NOTE})\n")
     out += _render_test_patch(defect["id"], defect["test_patch"])
     if not several:
         site = sites[0]
@@ -16490,6 +16853,12 @@ def _executability_record(probe: dict, findings: Findings,
     else:
         nothing = "not_tried"
     return {"probe_complete": complete, "probe_state": probe.get("state"),
+            "untrusted": (probe.get("state") == PROBE_NOT_RUN
+                          and probe.get("reason") == UNTRUSTED_REASON),
+            # Execution off: the same absence of runs, chosen by the job for speed, on lanes
+            # whose tools nobody confined. Its own line, so the report claims no confinement.
+            "execution_off": (probe.get("state") == PROBE_NOT_RUN
+                              and probe.get("reason") == EXECUTION_OFF_REASON),
             "build": answers["build"], "tests": answers["tests"],
             # Where the probe reports a capability and not one proposed reproduction ran.
             "unused": complete and PROBE_YES_WORD in (build, tests) and bool(proposed)
@@ -16528,6 +16897,25 @@ def _executability(record: dict) -> list[str]:
         # the environment the probe ran in.
         if record["summary"]:
             out += _item("  - What the probe reported: ", record["summary"])
+    elif record.get("execution_off"):
+        out = [f"- **Execution was off for this job: the review ran no build, test or "
+               f"reproduction.** Every worker was told to run nothing and launched with its "
+               f"lane's read-only command, whose tools were not otherwise confined; only "
+               f"untrusted mode holds a worker to reading. "
+               f"Not run: the capability probe, so whether this tree builds and whether its "
+               f"tests run is unknown; {_plural(proposed, 'reproduction')} the readers "
+               f"proposed; any failing test. Every verdict below is a reading.\n"]
+    elif record.get("untrusted"):
+        # First among the executability lines, because a reader who misses it reads every
+        # verdict below as stronger than it is.
+        out = [f"- **Untrusted mode: this run executed no code from the reviewed tree.** "
+               f"Every worker was a Claude session that could only read and search files, "
+               f"or a Codex session told to run nothing, whose sandbox let any command read "
+               f"the tree alone, write nothing and reach no network. Not run: "
+               f"the capability probe, so whether this tree builds and whether its tests "
+               f"run is unknown; {_plural(proposed, 'reproduction')} the readers proposed; "
+               f"any failing test. Every verdict below is a reading, and nothing here "
+               f"passed a run.\n"]
     else:
         out = [f"- Executability: unknown. The capability probe is recorded as "
                f"{record['probe_state']}, so "
@@ -17082,7 +17470,11 @@ def _rerun_instructions(shown: dict, replaced: str, rundir_stated: bool) -> list
                       f"        --job ./{JOB_FILE_NAME} \\",
                       "        --rundir <a directory that does not exist yet> \\",
                       "        --adapter <your adapter configuration> \\",
+                      *(["        --untrusted \\"] if shown.get("untrusted") is True else []),
                       "        --go"], indent=""),
+            *([f"\nThe job's `untrusted` field makes `--untrusted` required, with an "
+               f"adapter configuration in the shape untrusted mode takes.\n"]
+              if shown.get("untrusted") is True else []),
             f"\nThree things this page cannot fill in. `--rundir` has to name a directory that "
             f"does not exist yet, outside the reviewed tree and outside every git repository. "
             f"`--adapter` is the configuration saying which runtime runs each lane. What ran "
@@ -17095,10 +17487,15 @@ def _rerun_instructions(shown: dict, replaced: str, rundir_stated: bool) -> list
 
 def _the_job_record(job: dict, notes: dict[str, str] | None, inventory: dict,
                     areas: Sequence[dict], tags: dict[str, str],
-                    rundir_stated: bool = False, answered: bool = False) -> dict:
+                    rundir_stated: bool = False, answered: bool = False,
+                    untrusted_run: bool = False) -> dict:
     """The job the run answers, field by field, read off ``job.json``, ``job-notes.json``,
     ``areas.json`` and ``inventory.json`` and nothing a worker wrote; and the job itself,
-    for the rerun instructions."""
+    for the rerun instructions.
+
+    A run planned with ``--untrusted`` prints its job with ``untrusted: true`` even where the
+    job file left the key out: the flag lives in the run's record, not the job, and a rerun
+    recipe that dropped it would review the same untrusted tree in trusted mode."""
     by_subject = job["partition"] == "subject"
     # Which list a reader was handed is the area's, not always the job's, so the sentence
     # cannot claim every area read under the lenses below it. Only a subject-mode job can
@@ -17117,7 +17514,8 @@ def _the_job_record(job: dict, notes: dict[str, str] | None, inventory: dict,
             "questions": bool(job.get("questions")), "answered": answered,
             # The job as the report prints it. `root` is the one field held back: it is
             # this machine's path to the tree, and the reader's tree is at theirs.
-            "job": {key: (None if key == "root" else value) for key, value in job.items()},
+            "job": {**{key: (None if key == "root" else value) for key, value in job.items()},
+                    **({"untrusted": True} if untrusted_run else {})},
             "replaced": "root", "rundir_stated": rundir_stated}
 
 
@@ -17470,7 +17868,8 @@ def report_document(job: dict, dispatch: DispatchRecord, inventory: dict,
         "legend": _legend_record(names),
         "how_it_ran": _how_it_ran_record(rundir, dispatch, findings, inventory),
         "the_job": _the_job_record(job, job_notes, inventory, areas, tags, rundir is not None,
-                                   report_notes is not None and bool(report_notes.answers)),
+                                   report_notes is not None and bool(report_notes.answers),
+                                   rundir is not None and read_untrusted(rundir)),
         "coverage": _coverage_section_record(job, inventory, reading, batches, states, probe,
                                              findings, files_of, ungrouped, names),
         "provenance": _provenance_record(findings, tags),
@@ -17972,7 +18371,12 @@ def _render_coverage_section(record: dict) -> list[str]:
     if record["clean"]:
         out.append(f"{EVERY_UNIT_RETURNED}\n")
     probe = record["probe"]
-    if probe is not None:
+    if probe is not None and probe["state"] == PROBE_NOT_RUN:
+        out += _item(f"- {probe['unit']} (capability probe) — {probe['state']}: ",
+                     str(probe["reason"]),
+                     "It was never planned. Nothing in this run built the tree, ran its "
+                     "tests or ran a reproduction.")
+    elif probe is not None:
         out += _item(f"- {probe['unit']} (capability probe) — "
                      f"{probe['state']}: ", str(probe["reason"] or "no reason was recorded"),
                      "No finding is affected. What is not known is whether this tree builds "
@@ -19446,6 +19850,9 @@ def fix_brief_document(findings: Findings, probe: dict, tests: FixBriefTests | N
             "status": DEFECT_ESTABLISHED if established else DEFECT_UNRESOLVED,
             "severity": _most_severe([s["severity"] for s in (established or live)]),
             "related": [ref for ref in defect["cross_references"] if ref in live_ids],
+            **({"may_be_same_as": [ref for ref in defect["may_be_same_as"]
+                                   if ref in live_ids]}
+               if "may_be_same_as" in defect else {}),
             "account": account,
             "what_goes_wrong": said,
             "fix": defect["fix"],
@@ -19559,7 +19966,18 @@ def _fix_brief_setup(doc: dict, defects: Sequence[dict], data: str) -> list[str]
         out.append(f"- {FIX_BRIEF_SHELL_NOTE}\n")
     if any(_needs_powershell_7_3(argv) for argv in printed):
         out.append(f"- {FIX_BRIEF_5_1_NOTE.format(data=f'`{data}`')}\n")
-    if probe["state"] != UNIT_COMPLETE:
+    if probe["state"] == PROBE_NOT_RUN and probe.get("reason") == EXECUTION_OFF_REASON:
+        out.append(f"- **Execution was off for this review.** Not run: a build, the "
+                   f"tests, any reproduction below, "
+                   f"any failing test. Every defect here was established by reading. Run a "
+                   f"defect's reproduction before you take a fix as proved.\n")
+    elif probe["state"] == PROBE_NOT_RUN:
+        out.append(f"- **This review ran in untrusted mode and executed no code from the "
+                   f"reviewed tree.** Not run: a build, the tests, any reproduction below, "
+                   f"any failing test. Every defect here was established by reading. Run a "
+                   f"defect's reproduction yourself, where you trust the tree enough to, "
+                   f"before you take a fix as proved.\n")
+    elif probe["state"] != UNIT_COMPLETE:
         out += _item(f"- The capability probe is recorded as {_one_line(str(probe['state']))}, "
                      f"so nobody found out how to build this tree or run its tests: ",
                      probe["reason"] or "no reason recorded")
@@ -19584,6 +20002,8 @@ def _fix_brief_entry(defect: dict, data: str) -> list[str]:
     meta = f"- Severity: {defect['severity']} · Sites: {len(defect['sites'])}"
     if defect["related"]:
         meta += f" · Related: {', '.join(defect['related'])}"
+    if defect.get("may_be_same_as"):
+        meta += f" · May be the same defect as: {', '.join(defect['may_be_same_as'])}"
     out.append(meta + "\n")
     label = ("What goes wrong, as the merge check upheld it."
              if defect["account"] == FIX_ACCOUNT_MECHANISM else WHAT_GOES_WRONG_LABEL)
@@ -20323,7 +20743,8 @@ def _run_sites(rundir: Path, units_doc: dict) -> Clustering:
     cluster_units = [u for u in units_doc["units"] if u.get("kind") == CLUSTERER_KIND]
     check_clustering(routed["candidates"], cluster_units)
     return build_clusters(routed["candidates"], cluster_units,
-                          read_clustering_results(rundir, cluster_units, routed["candidates"]))
+                          read_clustering_results(rundir, cluster_units, routed["candidates"]),
+                          read_code_clusters(rundir))
 
 
 def _run_grouping(rundir: Path, units_doc: dict, clustering: Clustering | None = None,
@@ -20536,7 +20957,8 @@ def check_result(rundir: Path, unit_id: str, payload: object) -> CheckOutcome:
         # value the stage will use is the one `check` has to use, or the gap this command
         # closes reopens between the two.
         _verdicts, rejected = parse_verifier_result(
-            payload, unit_id, batch, unit.get("asks", DEFECT_ASKS), asked=asked)
+            payload, unit_id, batch, unit.get("asks", DEFECT_ASKS), asked=asked,
+            untrusted=no_run_reason(rundir) is not None)
         return CheckOutcome(rejected)
     if kind == CLUSTERER_KIND:
         # A part is held to the rule the stage holds it to: a site in it never spans files.
@@ -20605,6 +21027,12 @@ def build_parser() -> argparse.ArgumentParser:
              "itself may be there). Omit it and the engine mints one under the host's "
              "temporary directory, named from the clock and the job's digest, which is the "
              "only form that cannot collide with another run",
+    )
+    plan.add_argument(
+        "--untrusted", action="store_true",
+        help="plan a run that executes no code from the reviewed tree: no capability probe, "
+             "no reproduction, no failing test. Recorded in the run directory, so every "
+             "later stage reads it",
     )
     route = sub.add_parser("route", help="turn every reading result into candidates and "
                                         "route each to a verifier that did not raise it")
@@ -20683,6 +21111,17 @@ def _run_plan(args: argparse.Namespace) -> int:
     minted: Path | None = None
     try:
         job = load_job(args.job)
+        if job.untrusted and not args.untrusted:
+            raise JobError(
+                "field 'untrusted' is true: this job reviews code you did not write, and a "
+                "worker started in that tree can run what it holds, so plan it with "
+                "--untrusted (see the skill's dispatch reference, Untrusted mode). To review "
+                "code you trust, take the field out of the job")
+        if args.untrusted and test_patch_threshold(job) is not None:
+            raise JobError(
+                "field 'test_patches' is on and this run is untrusted; a failing test counts "
+                "only once it has been run, and " + UNTRUSTED_REASON + ", so set "
+                "test_patches to {\"mode\": \"off\"}")
         # Omitted: the engine mints one. A caller choosing the name is a caller choosing
         # another run's name, and the emptiness check below cannot help when the collision
         # happens before it runs.
@@ -20691,7 +21130,7 @@ def _run_plan(args: argparse.Namespace) -> int:
         else:
             minted = mint_rundir(args.job)
             rundir = check_rundir(minted, job)
-        inventory = measure_files(job, enumerate_files(job))
+        inventory = measure_files(job, enumerate_files(job), untrusted=args.untrusted)
         areas = partition(job, inventory)
         companions = load_companions()
         # Every payload that can refuse, rendered and thrown away, before the snapshot
@@ -20724,8 +21163,9 @@ def _run_plan(args: argparse.Namespace) -> int:
             write_job_copy(rundir, job)
             write_areas(rundir, job, areas)
             # Before the listing, which is what commits a plan.
-            write_run_format(rundir)
-            write_units(rundir, job, inventory, areas, companions)
+            write_run_format(rundir, untrusted=args.untrusted,
+                             execution_off=job.execution is False)
+            write_units(rundir, job, inventory, areas, companions, untrusted=args.untrusted)
         except BaseException:
             _remove_what_was_written(rundir, keep_job=keep_job, made_rundir=made_rundir)
             raise
@@ -20920,8 +21360,19 @@ def _run_cluster(args: argparse.Namespace) -> int:
                 routed["candidates"], limits=read_limits(rundir), rationales=rationales,
                 head=render_clusterer_payload(companions.clusterer_brief, problem, (),
                                               rationales, schema=companions.clusterer_schema))
-            if taking:
+            by_code = grouped_by_code(_read_job(rundir))
+            if by_code:
+                resolved = resolve(routed["candidates"], holder, states)
+                standing = frozenset(cid for cid, r in resolved.items()
+                                     if r.status not in ("refuted", COVERAGE_GAP_REFUTED))
+                model_lanes = model_clustered_lanes(routed["candidates"], standing)
+                units = tuple(u for u in units if (u.area, u.asks) in model_lanes)
+            # A run grouped by code can have nothing to take off the disk and still hold a
+            # publication built from the old grouping, so a redo there always clears it.
+            if taking or (args.redo and by_code):
                 apply_redo(rundir, taking, units_doc)
+            if by_code:
+                write_code_clusters(rundir, routed["candidates"], model_lanes)
             write_clusters(rundir, units_doc, routed["candidates"], rationales, units,
                            companions, problem)
         finally:
@@ -20960,7 +21411,11 @@ def _run_merge(args: argparse.Namespace) -> int:
                 asked=asked_tests(_read_job(rundir), routed["candidates"]))
             rationales = verified_rationales(routed["candidates"], holder, states)
             clustering = _run_sites(rundir, units_doc)
-            material = merge_material(clustering, routed["candidates"], rationales)
+            # Grouping one mistake across several places is presentation, not finding: a run
+            # grouped by code asks no merger, and so its merge check has nothing to check.
+            by_code = grouped_by_code(_read_job(rundir))
+            material = (() if by_code else
+                        merge_material(clustering, routed["candidates"], rationales))
             units = plan_merge(companions.merger_brief, problem, material,
                                companions.merger_schema)
             write_merge(rundir, units_doc, units, material, companions, problem)
@@ -20969,7 +21424,7 @@ def _run_merge(args: argparse.Namespace) -> int:
     except ReviewPanelError as exc:
         sys.stderr.write(f"{_PROG}: {exc}\n")
         return 2
-    sys.stdout.write(merge_summary(units, clustering))
+    sys.stdout.write(merge_summary(units, clustering, by_code))
     return 0
 
 
@@ -21044,7 +21499,8 @@ def _synthesis_defects(rundir: Path, units_doc: dict, routed: dict) -> tuple:
     cluster_units = [u for u in units_doc["units"] if u.get("kind") == CLUSTERER_KIND]
     check_clustering(routed["candidates"], cluster_units)
     cluster_states = read_clustering_results(rundir, cluster_units, routed["candidates"])
-    clustering = build_clusters(routed["candidates"], cluster_units, cluster_states)
+    clustering = build_clusters(routed["candidates"], cluster_units, cluster_states,
+                                read_code_clusters(rundir))
     # The defects are the grouping the merge check upheld, so a defect of several sites is
     # narrated once with every site's material.
     _merge, check, grouping = _run_grouping(rundir, units_doc, clustering)
@@ -21202,7 +21658,8 @@ def _assemble_report(rundir: Path, units_doc: dict, generation: int | None) -> R
     cluster_units = [u for u in units_doc["units"] if u.get("kind") == CLUSTERER_KIND]
     check_clustering(routed["candidates"], cluster_units)
     cluster_states = read_clustering_results(rundir, cluster_units, routed["candidates"])
-    clustering = build_clusters(routed["candidates"], cluster_units, cluster_states)
+    clustering = build_clusters(routed["candidates"], cluster_units, cluster_states,
+                                read_code_clusters(rundir))
     merge, merge_check, grouping = _run_grouping(rundir, units_doc, clustering)
     synthesis_units = [u for u in units_doc["units"] if u.get("kind") == SYNTHESIZER_KIND]
     every = group_sites(clustering, grouping)
@@ -21233,7 +21690,8 @@ def _assemble_report(rundir: Path, units_doc: dict, generation: int | None) -> R
     findings = build_findings(dispatch, routed["candidates"], resolved, clustering,
                               cluster_states, inventory["commit"], snippets, synthesis,
                               states, batches, grouping=grouping, merge=merge,
-                              merge_check=merge_check, tests_asked=asked is not None)
+                              merge_check=merge_check, tests_asked=asked is not None,
+                              links=grouped_by_code(job))
     # Checked against the defects just built, so a note naming a defect this run does
     # not have is refused before anything is published.
     report_notes = _read_report_notes(rundir, [c["id"] for c in findings.defects])

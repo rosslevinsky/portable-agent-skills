@@ -116,6 +116,9 @@ does not guess, so skipping the file is not self-documenting.
 | `questions` | Optional. Non-empty text, carried as written. No reader is shown it; the operator answers it after the run, in `report-notes.json`. |
 | `test_patches` | Optional. `{"mode": "on", "min_severity": "major"}` — any of `blocker`, `major`, `minor`, `nit`, and `nit` means every defect — or `{"mode": "off"}`. Absent is off. |
 | `support` | Optional. A non-empty list of paths and prefixes copied into the snapshot beside the review and read by no reader. |
+| `execution` | Optional. `false` runs no code from the reviewed tree: no capability probe, every verdict a reading, every unit on its lane's read-only command. Absent, code may run. |
+| `grouping` | Optional. `"code"` has the engine merge only exact duplicates and run no merge round; `"model"`, or absent, runs the clusterer, merger and merge checker. |
+| `untrusted` | Optional. `true` lets the job run only with `run --untrusted` (`references/dispatch.md`); `plan` refuses it otherwise. Absent or `false`, the run's flag decides. |
 
 Each area: `name` (distinct, and distinct ignoring case); `paths`; optionally `also_read`;
 optionally `remainder: true` on at most one area, which may then have empty `paths`;
@@ -158,6 +161,26 @@ entries sit beside the defects it was run for and bury them. Ask only where the 
 problem statement is plainly about one kind of defect; otherwise leave it out and let the
 tree decide.
 
+**`execution`.** `false` is for speed, not for distrust: the workers run on the ordinary
+lanes and are told to run nothing. No capability probe is planned. Each verifier judges by
+reading, and the engine refuses a `reproduced` verdict and any evidence from a run, as in
+untrusted mode. Because no unit is write-capable, none counts against `writers`, no copy of
+the snapshot is made, and the verification batches run side by side within the slots.
+`test_patches` on is refused beside it, since a failing test counts only once run. For code
+nobody should run, use untrusted mode instead (`references/dispatch.md`): this key does not
+confine the workers' tools.
+
+**`grouping`.** With `"code"`, the engine forms sites itself. Two candidates merge only when
+they name the same file over overlapping lines and make the same claim: the same failure
+text, or the same quoted lines and the same consequence, each compared as lower-case words.
+Nothing weaker merges, because nearness is never a reason (`clusterer.md`). Overlapping
+candidates with different claims stay separate defects, and the report shows each with the
+others it overlaps under "May be the same defect as". The links are pairwise: A beside B and
+B beside C does not put A beside C. A clusterer still runs for an area where at least 8 of
+the candidates no verifier refuted overlap another with a different claim. No merger runs,
+so no merge checker does either: a defect is never grouped across places. A duplicate costs
+a reader a few seconds; a wrong merge loses a defect.
+
 **`also_read`** lists paths the area's readers open as well — a test beside its subject, a
 document beside the code it describes — that belong to another area for responsibility.
 They count toward the area's payload ceiling and not toward closure, and a finding in one
@@ -192,6 +215,59 @@ alone: an area whose part is one file over the ceiling may carry no `also_read`.
   "files": ["install.py", "scripts/bootstrap.py", "scripts/verify.py"]
 }
 ```
+
+### One change (PR mode)
+
+To review one change rather than a tree, write the job with the driver instead of by hand:
+
+```
+<python> <this skill's dir>/review_panel_run.py pr-job --root <checkout at head> \
+    --base <base commit> --head <head commit> --out <dir>/job.json
+```
+
+`--root` is an absolute path to the top of a git checkout at the head commit with nothing
+uncommitted, because the review reads the working tree. The job is a file-mode job whose
+`files` are the files the change touched. The files that mention, by name, a function or
+class it touched — found with git alone, at most `--max-callers` of them (20 by default) —
+go in `support`: in the snapshot and named in the problem statement, assigned to nobody.
+Names under four characters and common ones such as `parse` or `update` are not searched,
+nor any past the first 40. The scope record lists the names searched and those past the
+40th, so check it before trusting that a call site was seen. `--base` may be the base branch's tip: the change is read from
+where the head forked from it, so the base branch's later commits are not mistaken for
+the change. Its `problem` names the two commits, the line ranges the change touched at the head, the
+files it deleted and the caller files; it quotes no code.
+
+The job is set for speed. It writes `coverage: false`, `execution: false` and
+`grouping: "code"`, so the run has readers, read-only verifiers, at most a few clusterers,
+and synthesis. Assigning the caller files whole turns a small change into several large
+areas to read, and write-capable verifiers and the merge rounds add most of the remaining
+time. Each default has a flag to undo it:
+`--assign-callers`, `--execution`, `--grouping model`, and `--coverage`, which leaves the
+key out so the engine decides from the tree as for any job: a change with no test in scope
+still gets no auditor. `--problem-extra <file>` appends text, such as the change's own
+description.
+
+The job also writes `untrusted: true`, because the change under review is usually someone
+else's, and a worker started in its checkout loads the hooks and settings the change
+carries. `run` then refuses it unless given `--untrusted` and an adapter config in the
+shape untrusted mode requires (`references/dispatch.md`). For a change you trust, such as
+your own branch, pass `--trusted` to `pr-job`, which leaves the key out. Without it,
+`pr-job` checks that the checkout is the head by hashing the files the review reads, not
+with `git status`, which runs any clean filter the repository's config names; a file that
+a filter converts is refused as changed.
+
+`job-notes.json` (replacing one already there) and `<job name>.pr-scope.json`
+are written beside the job. The scope record also lists every caller over the cap, the changed binary files, which are not reviewed, and every changed
+file a job cannot list (a submodule, a symbolic link, a name holding a glob or control
+character). `plan` records every tracked file the list leaves out, as for any
+`files` job.
+
+**These settings are chosen for a review of one change.** A hand-written job over a whole
+tree keeps the slower defaults unless it sets the keys, and should set them only where the
+review can do without what they drop. Each gives something up: without `coverage` there
+are no missing-test findings, without `execution` no verdict is reproduced, and under
+`grouping: "code"` the report holds more defects that may be one. Every run, whatever its
+job, runs four workers a lane by default (`references/dispatch.md`).
 
 ### Subject mode
 

@@ -8,6 +8,70 @@ Versions use [Calendar Versioning](https://calver.org/) in the form
 A MICRO bump in the same month indicates a follow-up release; a new month
 starts from `.0` again.
 
+## [2026.12.0] - 2026-12-11
+
+### Added
+
+- **`/review-panel` can review one pull request instead of a whole tree.** The driver's
+  `pr-job` command writes the job from a base commit and a head commit. Readers review the
+  files the change touched. Files that mention a changed function or class by name, up to 20
+  by default, are copied in for the readers to look at, and the problem statement names the
+  changed lines. To be fast, the job runs no build, test or reproduction, skips the round that looks for
+  missing tests, and groups repeated findings without a separate merge step. A flag turns
+  each of these back on. Running code also needs `pr-job --trusted` and a run without
+  `--untrusted`, since an untrusted run runs nothing. `--slots N` and `--writers N` set how many agents run at once for
+  one run, without editing the adapter config.
+- **`--untrusted` reviews code you do not trust without running any of it.** It is an option
+  of `/review-panel`'s driver and of `/diff-review`. A Claude reviewer can only read and
+  search files. It loads no settings file and no connectors, and every hook is off, except
+  what your organization's managed settings impose, which no option can remove. Managed hooks
+  can still run, and apart from any read access managed settings grant, it can read only the
+  folders the review names. A provider set only in
+  the `env` of your Claude settings is not loaded for it, so set that in your environment
+  instead. A Codex reviewer runs in Codex's sandbox, which lets it read only the reviewed
+  folder, with no writes and no network. It loads no user config and has no web, app, plugin
+  or browser tool. Where this machine cannot hold Codex to that, the review uses Claude in its
+  place and says so. In this mode `/review-panel` runs no build, test or reproduction, does not
+  run `git status` (which can run a filter the repository names), and refuses `test_patches`.
+  A run keeps the mode until it ends, and the report says that nothing from the tree was run.
+  `/diff-review` in this mode reviews committed changes only.
+- **A pull request review runs in untrusted mode by default**, because the change is usually
+  someone else's. `pr-job` marks the job, and `run` refuses it without `--untrusted`. For
+  your own code, `pr-job --trusted` leaves the mark out. In untrusted mode `pr-job` checks
+  that the checkout matches the head commit by hashing the files the review reads.
+- **`/boss` coordinates the other Claude Code sessions on one machine**, one per tmux tab. It
+  surveys the tabs, settles which tab owns each piece of work, keeps a short state file and an
+  append-only decision log, and closes a tab by handing its work to another. Load its role
+  file at launch with `claude -n boss --append-system-prompt-file <skill folder>/role.md`, so
+  the role survives `/clear`. It reports a session that has been busy for 30 minutes with no
+  change to its transcript, and never restarts one. It does not bring sessions back after a
+  reboot: whatever restores your tmux tabs must start the boss with the same role-file option.
+  Claude Code in tmux on Linux or macOS only.
+
+### Changed
+
+- **`/review-panel` runs four agents per lane by default**, up from two, so up to eight run at
+  once. Set `slots` in the adapter config to use fewer.
+- **A `/review-panel` run stopped by a provider outage exits with code 3**, the code for a run
+  you can resume, instead of 0. A run that is drained or stopped before its report now ends
+  with a line saying the review is incomplete and what to do before running the same command
+  again.
+
+### Fixed
+
+- **`/review-panel` no longer stops when a Claude worker runs in Claude Code's Bash
+  sandbox.** That sandbox leaves empty files such as `.bashrc` and an empty Claude Code settings file in
+  the worker's folder, and the check that the review copy has not changed refused them, so the
+  run stopped after its first round. The check now passes over exactly those names, only when
+  they are empty and at the top of the copy.
+
+### Removed
+
+- **`/plan-init-v1`, `/plan-phase-v1` and `/plan-run-v1` are gone.** They ran plans written
+  before the `Format: v2` marker, tracked in `phases.md`. Running `install.py` again deletes
+  the copies it installed. `/plan-phase` and `/plan-run` still refuse a plan without the
+  marker, and now say to write a new plan from its goal with `/plan-init`.
+
 ## [2026.11.1] - 2026-11-20
 
 ### Added
@@ -1108,6 +1172,7 @@ release](README.md#installing-a-previous-release) to return to it.
 
 Initial release.
 
+[2026.12.0]: https://github.com/rosslevinsky/portable-agent-skills/releases/tag/v2026.12.0
 [2026.11.1]: https://github.com/rosslevinsky/portable-agent-skills/releases/tag/v2026.11.1
 [2026.11.0]: https://github.com/rosslevinsky/portable-agent-skills/releases/tag/v2026.11.0
 [2026.10.3]: https://github.com/rosslevinsky/portable-agent-skills/releases/tag/v2026.10.3

@@ -65,19 +65,24 @@ them and exits 0, so each of its commands carries `--add-dir ⟪input⟫`. The p
 when a write-capable command lacks a marker its read-only command uses.
 
 - `lanes` holds exactly `A` and `B`. `runtime`, `adapter` and both mode objects are
-  required, and `model` unless a `backend` states it; `slots` defaults to 2, `account` to the
+  required, and `model` unless a `backend` states it; `slots` defaults to 4, `account` to the
   backend's name or else `runtime`, and `provider_fault_patterns` to none.
 - `slots` is how many of the lane's workers run at once, and it decides how long the run
   takes. The right number is the account's rate limit, so tell the owner the default and ask
-  whether they want another; the preview marks a defaulted lane. A resume may change it.
+  whether they want another; the preview marks a defaulted lane. A resume may change it,
+  and `--slots N` on the command line sets every lane to `N` for that invocation without
+  editing the config.
+  Four is about 1.2 GB of worker processes over two lanes, at about 150 MB each.
   **Write-capable units run one at a time across both lanes whatever it says, unless
-  `writers` says more**; the slots speed up the reading, auditing and clustering rounds.
+  `writers` says more**; the slots speed up the reading, auditing and clustering rounds,
+  and every round of a job with `execution: false`, where no unit is write-capable.
   The preview prints each lane's share of the work.
 - `writers`, beside `lanes`, is how many write-capable units run at once across both lanes,
   each lane still within its `slots`. It defaults to 1, because separate copies still share
   ports, caches and credentials; more is the operator's claim that their builds and runs do
-  not collide, and the preview and the report print it. A resume may change it, and the
-  report prints the value of the driver that finished the run.
+  not collide, and the preview and the report print it. A resume may change it, and
+  `--writers N` on the command line sets it for that invocation. The report prints the
+  value of the driver that finished the run.
 - `adapter` is free text and is rendered verbatim in the report, so write what a reader
   months later needs: the mechanism, not just the product.
 - `account` is what an outage is counted against. Two lanes on one subscription share an
@@ -111,7 +116,14 @@ when a write-capable command lacks a marker its read-only command uses.
   the report says the overview is incomplete.
 - Each mode object takes `command` and `permission`, and optionally `result_mode`
   (default `stream-transcript`), `idle` (900 s) and `deadline` (3600 s). An hour is not
-  generous: a reader on a slower model can take more than half of one. A resume may change
+  generous: a reader on a slower model can take more than half of one. A unit past its
+  deadline is stopped and retried within its allowances, then reported as not answered;
+  raise the limits for a slow model. These two are the driver's only time limits on one worker. A
+  limit on tool use belongs in the command itself: Claude Code's print mode takes
+  `--max-turns <n>` (not in its `--help`, but accepted), and Codex has no such flag, so the
+  deadline is its bound. A worker cut off by it ends with no answer, and every retry meets
+  the same limit, so set it well above what the scope and model need; `--max-turns 60` is a
+  starting point for a review of one change. A resume may change
   a lane's commands whether or not the run paused; attempts launched after it use them.
 - `permission` is free text too, and the report prints both modes side by side. The engine
   cannot verify a sandbox, so it renders the claim rather than a vocabulary it could not
@@ -178,6 +190,90 @@ and neither is optional here:
 **Never a verdict-extraction flag of the supervisor's own.** That extraction is keyed to
 diff-review's verdict fields, not to a unit's schema, so it cannot land one of these
 replies.
+
+## Untrusted mode
+
+`run --untrusted` reviews a tree without running any of it. Each lane gives a `read_only`
+command and no `write_capable` one, because every unit, verifiers and synthesizers
+included, runs the read-only command. The command must be this shape, with the lane's own
+model and limits beside it:
+
+```json
+"read_only": {
+  "command": ["claude", "-p", "--output-format", "stream-json", "--verbose",
+              "--model", "⟪model⟫", "--tools", "Read,Grep,Glob", "--strict-mcp-config",
+              "--mcp-config", "/abs/path/empty-mcp.json", "--setting-sources=",
+              "--settings", "/abs/path/hooks-off.json",
+              "--add-dir", "⟪input⟫", "--add-dir", "⟪cwd⟫", "--", "⟪prompt⟫"],
+  "permission": "reads and searches files; no shell, no connector, no settings file",
+  "result_mode": "stream-transcript"
+}
+```
+
+- `--tools` holds no tool that runs or writes anything. `--strict-mcp-config` with an
+  empty `--mcp-config` drops the user's connectors, which `--tools` alone keeps.
+  `--setting-sources=` loads no settings file: the tree's own runs hooks as shell
+  commands, and the user's can hold a key helper and read grants. `--settings` turns off
+  the hooks plugins define.
+- The supervisor starts Claude in an empty directory, so a hook or key helper of the
+  organization's managed settings, which nothing removes, finds no script by a relative
+  path. The snapshot and the input are reachable only through the two `--add-dir`s, and
+  the supervisor refuses any other grant.
+- `empty-mcp.json` holds `{"mcpServers":{}}` and `hooks-off.json` holds
+  `{"disableAllHooks":true}`, nothing else. A file named by absolute path works on every
+  platform; the same JSON inline works where the argv is passed as a list, not where
+  Windows PowerShell 5.1 or a `.cmd` shim re-parses its quotes. Through a `.cmd` shim the
+  supervisor refuses any argument holding a character cmd.exe acts on, quotes included.
+- `--mcp-config` takes several values, so `⟪prompt⟫` comes after `--`.
+- The engine skips `git status` and records the tree's cleanliness as unknown, because
+  `status` runs any clean filter the repository's config names.
+
+The other lane may be a **confined Codex**, which gives the run a second model. Codex
+reads through its shell, so the operating system holds it instead: a permission profile
+lets it read the minimal system paths and its working directory, the snapshot or the
+unit's copy, and nothing else, with no write and no network.
+
+```json
+"read_only": {
+  "command": ["codex", "exec", "--json", "--ignore-user-config", "--ignore-rules",
+              "-m", "⟪model⟫", "-c", "approval_policy='never'",
+              "-c", "default_permissions='frozen'",
+              "-c", "permissions.frozen.filesystem={':minimal'='read', '⟪cwd⟫'='read'}",
+              "-c", "permissions.frozen.network.enabled=false",
+              "-c", "web_search='disabled'",
+              "--disable", "apps", "--disable", "plugins", "--disable", "remote_plugin",
+              "--disable", "browser_use", "--disable", "browser_use_external",
+              "--disable", "in_app_browser", "--disable", "computer_use",
+              "--disable", "image_generation", "--disable", "tool_suggest",
+              "--disable", "skill_mcp_dependency_install", "--disable", "hooks",
+              "--disable", "view_image",
+              "--output-schema", "⟪schema⟫", "--skip-git-repo-check", "-C", "⟪cwd⟫",
+              "--", "⟪prompt⟫"],
+  "permission": "reads its working directory only, held there by Codex's sandbox",
+  "result_mode": "stream-transcript"
+}
+```
+
+- Never `--sandbox`, `-s` or `sandbox_mode`: each replaces the profile with the older
+  sandbox, which reads the whole home directory. The supervisor refuses them, any second
+  readable path, `:root`, `~`, network on, a missing feature switch, and every flag or
+  setting it does not know.
+- Single-quoted TOML passes a Windows `.cmd` shim; double quotes do not.
+- The payload sits outside the one directory the session may read, so the driver hands
+  it over on stdin and fills `⟪prompt⟫` with a line that says so.
+- Before planning, the driver asks Codex's own sandbox to read a file inside a granted
+  directory, and to fail to read one beside it, write, or connect. Where any of that
+  fails, as it does without bubblewrap or user namespaces on Linux, the lane runs the
+  Claude lane's command instead, the driver says why, and `dispatch.json` and the report
+  record it. With no Claude lane, the run stops. Never an unconfined Codex.
+
+The supervisor holds every launch to one of those shapes, smokes included, and the driver
+asks it about each lane's command before planning, so a wrong one costs nothing. `writers`
+defaults to every slot of both lanes, since nothing is built. A run planned with the flag
+keeps it: a resume without it is refused, and so is `--untrusted` on a run planned
+without it. So is a resume whose confinement check answers differently from the plan's,
+since a lane cannot change its model half way. Two Claude lanes are not two models unless
+their `model` values differ, and the rung says which.
 
 ## When a run stops
 

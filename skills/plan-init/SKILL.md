@@ -196,7 +196,7 @@ it and leave it alone. So it carries no `State`, `Phase`, `Blocker` or `Last upd
 lives in `execution.md` and the phase documents, as checkboxes.
 
 The `| Format | v2 |` row is the marker the other skills look for: `/plan-phase` and
-`/plan-run` act only on plans that carry it, and the v1 skills never do. Emit it
+`/plan-run` act only on plans that carry it, and a v1 plan never does. Emit it
 exactly as the two-cell table row shown in the template.
 
 ---

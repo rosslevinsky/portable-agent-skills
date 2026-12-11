@@ -16,6 +16,7 @@ leaves a reader learning what this directory contains by running it instead of r
 
 | Suite | What it asserts |
 | --- | --- |
+| `test_boss.py` | The boss skill's `boss.py`: the snapshot never opens a `.key` file and counts a session live only while its process is the one that wrote the record, the hang check only reports, and the decision log only appends |
 | `test_decisions_ledger.py` | A `DECISIONS.md` holds rationale that has LEFT the runtime path, not a second copy of it |
 | `test_encoding_hygiene.py` | Every text file read or written by shipped Python names its encoding |
 | `test_extract_frames.py` | `extract-frames.sh` must not report success over a caller's bad argument |
@@ -122,9 +123,6 @@ Paired positive / negative fixtures:
 | `test_validate_skill_references_escape.md` | **Fails** — the `references/`-level escape threshold: one `../` is allowed there, two and three are not. Asserted on the reported level count, since at depth 0 the same file is rejected for a different reason |
 | `test_validate_unterminated_fence.md` | **Fails** — a code fence that is never closed, so every line below it reads as code and a `_Classification:` there is quoted rather than declared |
 | `test_validate_unterminated_fence_midfile.md` | **Fails** — three fences with the *first* one unterminated. The scan re-pairs past a missing closer and ends clean, so this case is caught by delimiter parity rather than by the state machine; the single-fence fixture above could never exercise it |
-| `test_validate_v1_routing_unqualified_self.md` | **Fails** — a v1 skill body referring to its own suite unqualified (`everything after /plan-init`); intra-suite references, self-references included, must be `-v1`-qualified |
-| `test_validate_v1_routing_qualified_redirect.md` | **Fails** — the opposite direction: a `Format: v2` refusal guard whose forward redirect has been `-v1`-qualified, when canonical means v2 |
-| `test_validate_v1_routing_clean.md` | **Passes** — both directions right in one file: `-v1`-qualified intra-suite references, unqualified forward redirect |
 | `test_validate_repeated_reference_fallback.md` | **Passes** — a companion's fallback stated once, then referenced repeatedly; the relaxed rule must accept it |
 
 
@@ -164,9 +162,7 @@ skills trees in-memory: the discovery rules
 discovery), the plan-duel companion/engine requirements, the
 engine-portability and file-kind gating rules, the content-hygiene
 sweep (non-artifact assets, mixed-encoding files, `__pycache__` exclusion),
-the frontmatter-`name:`-equals-directory rule, and `-v1` description
-disjointness (shared opening sentence and missing choose-me condition are
-exercised separately, so neither can mask the other).
+and the frontmatter-`name:`-equals-directory rule.
 
 ## Why two styles coexist
 

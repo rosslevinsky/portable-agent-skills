@@ -82,7 +82,10 @@ account, fix and related defects, its first test, what would settle it where it 
 unresolved, and its quoted source. A defect of several sites gives its account once, a
 table with one row per site (outcome, severity, what is particular to it, its test), and
 the quoted source at each site, or why none is quoted. Without a synthesis account, a
-defect of several sites shows the mechanism the merge check upheld.
+defect of several sites shows the mechanism the merge check upheld. In a run whose job set
+`grouping: "code"`, a defect whose site overlaps another defect's lines in the same file
+names that defect under **May be the same defect as**: the engine
+kept them apart rather than risk merging two defects into one.
 
 **Evidence** follows, one entry per site in site order, headed by its number, location,
 outcome and defect. It holds every line the site's readers and checkers recorded, less

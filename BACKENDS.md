@@ -444,5 +444,5 @@ provider serves in the US can be rate-limited when that provider's capacity, whi
 share, runs out.
 OpenRouter then answers 429, "temporarily rate-limited upstream". Codex exits after its
 retries, while Claude Code keeps retrying. To fix it, wait, or use the same model on the other
-provider. A `review-panel` lane on a backend runs two workers at once by default (its `slots`
-setting), and may need that lowered for a provider with a tighter limit.
+provider. A `review-panel` lane on a backend runs four workers at once by default (its `slots`
+setting). Lower it for a provider with a tighter limit.

@@ -539,23 +539,10 @@ classification declaration near the top of their SKILL.md.
 
 ## v2 Planning-Workflow Contract
 
-Two generations of the planning suite ship together. One rule about them binds **skill text**
-and belongs here; the rest is repository maintenance and lives in
-[CONTRIBUTING.md](CONTRIBUTING.md).
-
-A v2 `plan.md` carries a `| Format | v2 |` Status-table row. The v2 skills act only on marked
-plans, and the `-v1` skills stay **marker-agnostic in behavior** — the marker never changes
-what a v1 skill *does*. The one allowed exception is a **read-only refuse-and-redirect
-guard**: `plan-phase-v1` / `plan-run-v1` may detect a `Format: v2` plan solely to stop and
-point the user at `/plan-phase` / `/plan-run`, never to act on it.
-
-**Inside a v1 skill, a reference to a sibling — or to the skill itself — must be
-`-v1`-qualified**, because the unqualified names belong to the v2 suite. A **forward
-redirect** to that suite must be **unqualified**, because canonical means v2. The two are
-told apart by paragraph: a block mentioning `Format: v2` is a redirect context and every
-other block is intra-suite. `check_v1_suite_routing` enforces both directions, and its
-granularity is the paragraph — a redirect paragraph reads every bare name in it as a
-redirect.
+A v2 `plan.md` carries a `| Format | v2 |` Status-table row, and the planning skills act
+only on marked plans. A plan without the row is from the removed `-v1` suite, tracked in
+`phases.md`; `plan-phase` and `plan-run` refuse it and tell the user to rewrite it with
+`/plan-init`, rather than guess at its tracker.
 
 The tracker format itself — `execution.md` against `phases.md`, the checkbox shape, why scope
 is decided by filename and why nothing in a tracker is parsed around — is not a portability

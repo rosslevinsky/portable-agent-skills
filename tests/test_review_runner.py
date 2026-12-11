@@ -2045,7 +2045,7 @@ class OwnershipIsTakenNotObserved(unittest.TestCase):
         later write follows it. POSIX requires O_CREAT|O_EXCL to fail on a symlink, which
         is exactly the case a check made before the write cannot enforce.
         """
-        source = inspect.getsource(review_runner.run)
+        source = inspect.getsource(review_runner._supervise)
         self.assertIn("O_EXCL", source,
                       "ownership is still being observed rather than taken")
 
@@ -2215,7 +2215,7 @@ class TheKillLadderReachesTheGroupAfterTheLeaderIsReaped(unittest.TestCase):
         self.assertEqual({pgid for pgid, _sig in sent}, {4321})
 
 
-def _run_lines(func="run"):
+def _run_lines(func="_supervise"):
     """Line numbers, within one function, of the calls and assignments whose ORDER is the
     guarantee. Asserted on the source because these windows are microseconds wide: a test
     that delivered a signal into one would be a race, and a green run would prove nothing.
@@ -4608,6 +4608,813 @@ class ARawReplyNeverWritesThroughALink(unittest.TestCase):
             with self.assertRaises(OSError):
                 review_runner._write_reply(str(self.findings), b"reply")
         self.assertEqual(self.findings.read_bytes(), b"claimed")
+
+
+_FAKE_CLAUDE_SCRIPT = '''\
+import json, os, pathlib, sys
+here = pathlib.Path(__file__).resolve().parent
+with open(here / "argv.jsonl", "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(sys.argv[1:]) + "\\n")
+(here / "env.txt").write_text(os.environ.get("NoDefaultCurrentDirectoryInExePath", ""),
+                              encoding="utf-8")
+(here / "cwd.json").write_text(json.dumps({"cwd": os.getcwd(),
+                                           "entries": sorted(os.listdir("."))}),
+                               encoding="utf-8")
+text = "Read it. Nothing is wrong."
+print(json.dumps({"type": "assistant", "message": {"content": [
+    {"type": "text", "text": text}]}}), flush=True)
+print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                  "result": text}), flush=True)
+'''
+
+
+def _fake_claude(where: Path) -> Path:
+    """A program named ``claude`` that records its argv and answers as Claude's stream does:
+    one assistant message, then a successful result event. A ``.cmd`` shim on Windows and a
+    shell script elsewhere, so the name the runner judges is the name a user installs."""
+    script = where / "fake_claude.py"
+    script.write_text(_FAKE_CLAUDE_SCRIPT, encoding="utf-8")
+    if os.name == "nt":
+        program = where / "claude.cmd"
+        program.write_text(f'@"{PY}" "{script}" %*\r\n', encoding="utf-8")
+    else:
+        program = where / "claude"
+        program.write_text(f'#!/bin/sh\nexec "{PY}" "{script}" "$@"\n', encoding="utf-8")
+        program.chmod(0o755)
+    return program
+
+
+def _untrusted_argv(program="claude", config='{"mcpServers":{}}', prompt="Review the diff.",
+                    settings='{"disableAllHooks":true}',
+                    add_dir=os.path.abspath(os.sep) + "in"):
+    # `--setting-sources=` names no source in one argument: an empty argument reaches a
+    # Windows `.cmd` shim as `""`, a quote cmd.exe rereads.
+    return [program, "-p", "--output-format", "stream-json", "--verbose",
+            "--tools", "Read,Grep,Glob", "--strict-mcp-config", "--mcp-config", config,
+            "--setting-sources=", "--settings", settings,
+            "--add-dir", add_dir, "--", prompt]
+
+
+def _untrusted_launch(where: Path, prompt="Review the diff.", **swap):
+    """A read-only Claude argv that can really launch: the fake `claude`, the empty server
+    list and the hook switch as absolute files, and the reviewed tree granted with
+    `--add-dir`. Returns the argv and the tree, which is created with one file in it."""
+    program = _fake_claude(where)
+    config = where / "empty-mcp.json"
+    config.write_text('{"mcpServers":{}}', encoding="utf-8")
+    tree = where / "tree"
+    tree.mkdir(exist_ok=True)
+    (tree / "inside.txt").write_text("inside", encoding="utf-8")
+    argv = _untrusted_argv(program=str(program), config=str(config), prompt=prompt,
+                           settings=_hooks_off(where), add_dir=str(tree))
+    return [swap.get(part, part) for part in argv], tree
+
+
+def _hooks_off(where: Path) -> str:
+    """The hook switch as a file: the fake is a `.cmd` shim on Windows, and untrusted mode
+    refuses a quote cmd.exe would reread."""
+    path = where / "hooks-off.json"
+    path.write_text('{"disableAllHooks":true}', encoding="utf-8")
+    return str(path)
+
+
+class UntrustedModeLaunchesOnlyAReadOnlyClaude(unittest.TestCase):
+    """`--untrusted` admits Claude in one shape: the three read tools, no MCP connector, no
+    settings source, every hook off, and the prompt after `--`. Any other shape that is not
+    the confined Codex below is refused before anything is launched, so a skill that passes
+    the flag cannot run the reviewed tree's code by getting its command wrong."""
+
+    def test_the_read_only_claude_command_passes(self):
+        self.assertEqual(review_runner.untrusted_argv_problems(_untrusted_argv()), [])
+
+    def test_the_empty_config_may_be_a_file_named_absolutely(self):
+        with tempfile.TemporaryDirectory() as d:
+            config = Path(d) / "empty-mcp.json"
+            config.write_text('{"mcpServers": {}}', encoding="utf-8")
+            self.assertEqual(review_runner.untrusted_argv_problems(
+                _untrusted_argv(config=str(config))), [])
+            # Relative, the supervisor would read it from its own working directory and
+            # Claude from the one it starts in, so the two could read different files.
+            self.assertTrue(review_runner.untrusted_argv_problems(
+                _untrusted_argv(config="empty-mcp.json")))
+
+    def test_every_missing_or_widening_piece_is_refused(self):
+        base = _untrusted_argv()
+        valued = ("--tools", "--mcp-config", "--settings")
+
+        def without(flag):
+            at = base.index(flag)
+            return base[:at] + base[at + (2 if flag in valued else 1):]
+
+        def inserted(*extra):
+            cut = base.index("--")
+            return base[:cut] + list(extra) + base[cut:]
+
+        def replaced(old, new):
+            return [new if part == old else part for part in base]
+
+        cases = {
+            "no --tools": without("--tools"),
+            "no --strict-mcp-config": without("--strict-mcp-config"),
+            "no --mcp-config": without("--mcp-config"),
+            "no --setting-sources": without("--setting-sources="),
+            # Hooks from the user's own settings or a plugin run commands too.
+            "no --settings": without("--settings"),
+            "hooks left on": replaced('{"disableAllHooks":true}', '{"disableAllHooks":false}'),
+            "a further setting": replaced('{"disableAllHooks":true}',
+                                          '{"disableAllHooks":true,"apiKeyHelper":"sh"}'),
+            "a relative settings file": replaced('{"disableAllHooks":true}', "hooks-off.json"),
+            "a shell tool": replaced("Read,Grep,Glob", "Read,Grep,Glob,Bash"),
+            "a server": replaced('{"mcpServers":{}}', '{"mcpServers":{"x":{"command":"sh"}}}'),
+            "project settings": replaced("--setting-sources=", "--setting-sources=project"),
+            # The user's own settings carry hooks, an API key helper and read grants that
+            # `--settings` cannot take back.
+            "user settings": replaced("--setting-sources=", "--setting-sources=user"),
+            "user settings as a second argument": base[:base.index("--setting-sources=")]
+            + ["--setting-sources", "user"] + base[base.index("--setting-sources=") + 1:],
+            "--allowedTools": inserted("--allowedTools", "Bash"),
+            "--dangerously-skip-permissions": inserted("--dangerously-skip-permissions"),
+            "--plugin-dir": inserted("--plugin-dir", "/x"),
+            "a second --settings": inserted("--settings", '{"disableAllHooks":true}'),
+            # Claude reads the flag after an empty list as the list's first value, so
+            # this argv would lose --strict-mcp-config.
+            "an empty list before a switch": base[:base.index("--strict-mcp-config")]
+            + ["--disallowedTools"] + base[base.index("--strict-mcp-config"):],
+            "an empty list at the end": inserted("--add-dir"),
+            "bypassPermissions": inserted("--permission-mode", "bypassPermissions"),
+            "another program": ["codex"] + base[1:],
+            "no --": [part for part in base if part != "--"],
+            # After a switch, where nothing can claim it as its value.
+            "a stray argument": base[:2] + ["stray"] + base[2:],
+            "two after --": base + ["second"],
+            "a second config": inserted("--mcp-config", '{"mcpServers":{}}'),
+        }
+        for name, argv in cases.items():
+            with self.subTest(name):
+                self.assertTrue(review_runner.untrusted_argv_problems(argv), argv)
+
+    def test_a_command_that_would_run_a_hook_is_refused_for_that_reason(self):
+        """Without `--setting-sources` naming no source, a SessionStart hook in the reviewed
+        tree's `.claude/settings.json` runs although the tool list holds only the read
+        tools; without `--settings` naming `{"disableAllHooks":true}`, plugins' hooks run.
+        This suite cannot start a real Claude to show a hook running, so it holds the
+        supervisor to refusing every argv that lacks either."""
+        base = _untrusted_argv()
+        no_sources = [part for part in base if part != "--setting-sources="]
+        project = [("--setting-sources=project" if part == "--setting-sources=" else part)
+                   for part in base]
+        at = base.index("--settings")
+        no_settings = base[:at] + base[at + 2:]
+        hooks_on = [('{"disableAllHooks":false}' if part == '{"disableAllHooks":true}'
+                     else part) for part in base]
+        for name, argv in (("no --setting-sources", no_sources), ("project settings", project),
+                           ("no --settings", no_settings), ("hooks on", hooks_on)):
+            with self.subTest(name):
+                problems = " ".join(review_runner.untrusted_argv_problems(argv))
+                self.assertIn("hooks", problems, argv)
+
+    def test_a_windows_shim_or_executable_is_still_claude(self):
+        for program in ("claude.exe", "claude.CMD", "/usr/local/bin/claude"):
+            with self.subTest(program):
+                self.assertEqual(review_runner.untrusted_argv_problems(
+                    _untrusted_argv(program=program)), [])
+
+    def test_a_refused_command_is_never_launched(self):
+        with tempfile.TemporaryDirectory() as d:
+            marker = Path(d) / "ran"
+            res = _run("--idle", "5", "--deadline", "10", "--untrusted",
+                       "--findings", str(Path(d) / "findings.txt"),
+                       "--result-mode", "stream-transcript", "--",
+                       PY, "-c", f"open({str(marker)!r}, 'w').write('x')")
+            self.assertEqual(res["status"], "error")
+            self.assertIn("untrusted mode refuses this command", res["reason"])
+            self.assertFalse(marker.exists(), "the refused command ran")
+            self.assertFalse((Path(d) / "findings.txt").exists())
+
+    def test_the_check_reads_the_argv_after_its_markers_are_filled(self):
+        """What is judged is what would run. The marker, judged unfilled, is a relative
+        path and so not the empty server list; filled, it names an absolute file holding
+        that list. Only a check made after the fill lets this command start."""
+        with tempfile.TemporaryDirectory() as d:
+            schema = Path(d) / "schema.json"
+            schema.write_text('{"mcpServers":{}}', encoding="utf-8")
+            self.assertTrue(review_runner.untrusted_argv_problems(_untrusted_argv(
+                config=review_runner.SCHEMA_PATH_MARKER)))
+            argv, tree = _untrusted_launch(Path(d))
+            argv[argv.index("--mcp-config") + 1] = review_runner.SCHEMA_PATH_MARKER
+            res = _run("--idle", "30", "--deadline", "60", "--untrusted", "--schema",
+                       str(schema), "--untrusted-read", str(tree),
+                       "--findings", str(Path(d) / "findings.txt"),
+                       "--result-mode", "stream-transcript", "--", *argv)
+            self.assertEqual(res["status"], "ok", res)
+            seen = json.loads((Path(d) / "argv.jsonl").read_text(encoding="utf-8"))
+            self.assertEqual(Path(seen[seen.index("--mcp-config") + 1]).resolve(),
+                             schema.resolve())
+
+    def test_the_read_only_claude_command_runs_with_its_argv_unchanged(self):
+        with tempfile.TemporaryDirectory() as d:
+            argv, tree = _untrusted_launch(Path(d), prompt="Read the diff and report.")
+            res = _run("--idle", "30", "--deadline", "60", "--untrusted",
+                       "--untrusted-read", str(tree),
+                       "--findings", str(Path(d) / "findings.txt"),
+                       "--result-mode", "stream-transcript", "--", *argv)
+            self.assertEqual(res["status"], "ok", res)
+            seen = [json.loads(line) for line in
+                    (Path(d) / "argv.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(seen, [argv[1:]])
+            self.assertEqual(seen[0][-2:], ["--", "Read the diff and report."])
+            for flag, value in (("--tools", "Read,Grep,Glob"),
+                                ("--mcp-config", str(Path(d) / "empty-mcp.json")),
+                                ("--settings", str(Path(d) / "hooks-off.json")),
+                                ("--add-dir", str(tree))):
+                self.assertEqual(seen[0][seen[0].index(flag) + 1], value)
+            self.assertIn("--strict-mcp-config", seen[0])
+            self.assertIn("--setting-sources=", seen[0])
+
+    def test_a_batch_shim_refuses_an_argument_cmd_would_reread(self):
+        """Windows starts a `.cmd` through cmd.exe, which reparses its arguments, so an
+        unquoted `&` in the prompt would start a second command. Refused before launch,
+        on every platform, since the check reads only the resolved program's name."""
+        with tempfile.TemporaryDirectory() as d:
+            shim = Path(d) / "claude.cmd"
+            shim.write_text("@exit /b 0\r\n", encoding="utf-8")
+            config = Path(d) / "empty-mcp.json"
+            config.write_text('{"mcpServers":{}}', encoding="utf-8")
+            for name, argv in (
+                    ("an ampersand in the prompt", _untrusted_argv(
+                        program=str(shim), config=str(config), prompt="Review&whoami",
+                        settings=_hooks_off(Path(d)), add_dir=d)),
+                    ("inline JSON", _untrusted_argv(program=str(shim), config=str(config),
+                                                    add_dir=d))):
+                with self.subTest(name):
+                    res = _run("--idle", "5", "--deadline", "10", "--untrusted",
+                               "--untrusted-read", d, "--findings", str(Path(d) / "findings.txt"),
+                               "--result-mode", "stream-transcript", "--", *argv)
+                    self.assertEqual(res["status"], "error", res)
+                    self.assertIn("cmd.exe", res["reason"])
+            self.assertEqual(review_runner.untrusted_batch_problems(
+                ["C:/bin/claude.exe", "Review&whoami"]), [])
+            # The check the driver asks before planning applies the same rule.
+            checked = _run("--check-untrusted", "--", *_untrusted_argv(
+                program=str(shim), config=str(config)))
+            self.assertEqual(checked["status"], "error", checked)
+            self.assertIn("cmd.exe", checked["reason"])
+
+    def test_the_session_never_searches_its_working_directory_for_a_program(self):
+        """An npm `claude.cmd` runs `node` by name, and cmd.exe searches the working
+        directory for it before PATH. Untrusted mode sets the variable that stops that
+        search, so a `node` planted where the child starts cannot run; this asserts the
+        child receives it."""
+        with tempfile.TemporaryDirectory() as d:
+            report = Path(d) / "env.txt"
+            argv, tree = _untrusted_launch(Path(d))
+            res = _run("--idle", "30", "--deadline", "60", "--untrusted",
+                       "--untrusted-read", str(tree), "--findings", str(Path(d) / "findings.txt"),
+                       "--result-mode", "stream-transcript", "--", *argv)
+            self.assertEqual(res["status"], "ok", res)
+            self.assertEqual(report.read_text(encoding="utf-8"), "1")
+
+    def test_the_check_alone_launches_nothing(self):
+        ok = _run("--check-untrusted", "--", *_untrusted_argv())
+        self.assertEqual(ok["status"], "ok")
+        refused = _run("--check-untrusted", "--", "codex", "exec", "-s", "read-only", "x")
+        self.assertEqual(refused["status"], "error")
+        self.assertIn("untrusted mode refuses this command", refused["reason"])
+
+
+class AnUntrustedClaudeReadsOnlyWhatItIsGiven(unittest.TestCase):
+    """A read-only Claude can still run a command and read a file outside the tree through
+    the settings it loads and the directories it starts in or is granted. Untrusted mode
+    loads no settings file, starts Claude in an empty directory of the supervisor's own, and
+    admits an `--add-dir` only for a directory the caller named with `--untrusted-read`."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="rr-untrusted-reads-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.tree = self.tmp / "tree"
+        (self.tree / "sub").mkdir(parents=True)
+        self.sibling = self.tmp / "secret"
+        self.sibling.mkdir()
+
+    def problems(self, argv, reads):
+        return review_runner.untrusted_argv_problems(argv, reads=reads)
+
+    def test_a_setting_of_the_wrong_json_type_is_refused(self):
+        """Claude takes only a boolean for `disableAllHooks` and drops a settings value of
+        any other type, so `1` turns no hook off although Python's `1 == True`."""
+        for value in ("1", '"true"', "1.0", "[true]", "null"):
+            text = '{"disableAllHooks":%s}' % value
+            path = self.tmp / "hooks.json"
+            path.write_text(text, encoding="utf-8")
+            for spelling in (text, str(path)):
+                with self.subTest(spelling):
+                    self.assertTrue(review_runner.untrusted_argv_problems(
+                        _untrusted_argv(settings=spelling)))
+        for text in ('{"mcpServers":[]}', '{"mcpServers":0}'):
+            with self.subTest(text):
+                self.assertTrue(review_runner.untrusted_argv_problems(
+                    _untrusted_argv(config=text)))
+
+    def test_no_settings_file_is_loaded(self):
+        """With the user's settings loaded, a hook, an API key helper or a read grant there
+        runs or applies however the command line is spelled. Measured against Claude Code
+        2.1.334: `--setting-sources=` and `--setting-sources ""` start, authenticate, and
+        load none of them."""
+        base = _untrusted_argv()
+        at = base.index("--setting-sources=")
+        separate = base[:at] + ["--setting-sources", ""] + base[at + 1:]
+        self.assertEqual(review_runner.untrusted_argv_problems(separate), [])
+        for value in ("user", "user,project", "local", ","):
+            with self.subTest(value):
+                argv = [f"--setting-sources={value}" if part == "--setting-sources=" else part
+                        for part in base]
+                problems = " ".join(review_runner.untrusted_argv_problems(argv))
+                self.assertIn("--setting-sources", problems)
+
+    def test_each_grant_must_be_a_directory_the_caller_named(self):
+        reads = [str(self.tree)]
+        for name, grants in (("the tree", [str(self.tree)]),
+                             ("a directory inside it as well",
+                              [str(self.tree), str(self.tree / "sub")]),
+                             ("the tree twice", [str(self.tree), str(self.tree)])):
+            with self.subTest(name):
+                argv = _untrusted_argv(add_dir=grants[0])
+                cut = argv.index("--")
+                argv = argv[:cut] + [g for extra in grants[1:] for g in ("--add-dir", extra)] \
+                    + argv[cut:]
+                self.assertEqual(self.problems(argv, reads), [])
+        link = self.tmp / "tree" / "link"
+        try:
+            link.symlink_to(self.sibling, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            link = None
+        home = os.path.expanduser("~")
+        refused = {
+            "the root": os.path.abspath(os.sep),
+            "the home directory": home,
+            "an ancestor of home": os.path.dirname(home),
+            "a directory nobody named": str(self.sibling),
+            "a relative path": "tree",
+            "a climb out of the tree": str(self.tree) + os.sep + ".." + os.sep + "secret",
+            "a climb that stays inside": str(self.tree / "sub") + os.sep + "..",
+        }
+        if link is not None:
+            refused["a link out of the tree"] = str(link)
+        for name, grant in refused.items():
+            with self.subTest(name):
+                self.assertTrue(self.problems(_untrusted_argv(add_dir=grant), reads), grant)
+        # The inline spelling and a second grant are judged the same way.
+        base = _untrusted_argv(add_dir=str(self.tree))
+        cut = base.index("--")
+        for extra in (["--add-dir=" + os.path.dirname(home)],
+                      ["--add-dir", str(self.sibling)],
+                      ["--add-dir", str(self.tree), str(self.sibling)]):
+            with self.subTest(extra):
+                self.assertTrue(self.problems(base[:cut] + extra + base[cut:], reads))
+
+    def test_a_windows_path_must_name_its_drive(self):
+        """`\\review` is absolute to Python before 3.13 on Windows, and names a directory
+        on whichever drive the session starts on, which is not the supervisor's."""
+        import ntpath
+        for path, qualified in (("\\review", False), ("D:review", False),
+                                ("D:\\review", True), ("\\\\server\\share\\review", True)):
+            with self.subTest(path):
+                self.assertEqual(review_runner._fully_qualified(path, ntpath), qualified)
+
+    def test_a_config_file_path_must_name_its_drive_too(self):
+        """Claude reads `--mcp-config` and `--settings` files from where it starts, so a
+        drive-less Windows path would be judged on one drive and loaded from another."""
+        config = self.tmp / "empty-mcp.json"
+        config.write_text('{"mcpServers":{}}', encoding="utf-8")
+        argv = _untrusted_argv(config=str(config))
+        self.assertEqual(review_runner.untrusted_argv_problems(argv), [])
+        with unittest.mock.patch.object(review_runner, "_fully_qualified",
+                                        lambda *a, **k: False):
+            problems = review_runner.untrusted_argv_problems(argv)
+        self.assertTrue([p for p in problems if p.startswith("--mcp-config")], problems)
+
+    def test_a_cancel_before_the_launch_leaves_no_empty_directory_behind(self):
+        scratch = self.tmp / "scratch"
+        scratch.mkdir()
+        argv, tree = _untrusted_launch(self.tmp)
+
+        real = review_runner._same_or_inside
+        made = os.path.realpath(scratch)
+
+        def interrupted(path, directory):
+            # A cancel while the made directory is checked, and nowhere earlier.
+            if path.startswith(made):
+                raise KeyboardInterrupt
+            return real(path, directory)
+
+        with unittest.mock.patch.object(tempfile, "tempdir", str(scratch)), \
+                unittest.mock.patch.object(review_runner, "_same_or_inside", interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                review_runner.run(_parsed(
+                    "--idle", "5", "--deadline", "10", "--untrusted",
+                    "--untrusted-read", str(tree), "--findings", str(self.tmp / "findings.txt"),
+                    "--result-mode", "stream-transcript", "--", *argv))
+        self.assertEqual(os.listdir(scratch), [])
+
+    def test_a_spelling_of_home_in_another_case_is_still_home(self):
+        """On a volume that ignores case, `/users/ALICE` is the home directory although
+        its name differs. The comparison is by file identity, so it is refused there."""
+        home = os.path.realpath(os.path.expanduser("~"))
+        other = home.swapcase()
+        if not os.path.isdir(other):
+            self.skipTest("this volume tells names apart by case")
+        self.assertTrue(review_runner.untrusted_read_problems(other))
+        self.assertTrue(review_runner._same_or_inside(home, other))
+
+    def test_inside_is_decided_by_identity_where_both_exist(self):
+        sub = os.path.realpath(self.tree / "sub")
+        self.assertTrue(review_runner._same_or_inside(sub, os.path.realpath(self.tree)))
+        self.assertFalse(review_runner._same_or_inside(os.path.realpath(self.sibling),
+                                                       os.path.realpath(self.tree)))
+        # A prefix of the name is not a parent.
+        (self.tmp / "tree2").mkdir()
+        self.assertFalse(review_runner._same_or_inside(
+            os.path.realpath(self.tmp / "tree2"), os.path.realpath(self.tree)))
+
+    @unittest.skipUnless(os.name == "posix", "delivers a real SIGTERM")
+    def test_a_cancelled_review_leaves_no_empty_directory_behind(self):
+        """The signal path ends in `os._exit`, which skips the `finally` that removes it."""
+        scratch = self.tmp / "scratch"
+        scratch.mkdir()
+        script = self.tmp / "slow_claude.py"
+        script.write_text(
+            "import json, os, pathlib, time\n"
+            f"pathlib.Path({str(self.tmp / 'cwd.json')!r}).write_text("
+            "json.dumps({'cwd': os.getcwd()}), encoding='utf-8')\n"
+            "time.sleep(60)\n", encoding="utf-8")
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir()
+        program = bin_dir / "claude"
+        program.write_text(f'#!/bin/sh\nexec "{PY}" "{script}" "$@"\n', encoding="utf-8")
+        program.chmod(0o755)
+        argv, tree = _untrusted_launch(self.tmp)
+        argv[0] = str(program)
+        proc = subprocess.Popen(
+            [PY, str(Path(review_runner.__file__)), "--idle", "60", "--deadline", "90",
+             "--untrusted", "--untrusted-read", str(tree),
+             "--findings", str(self.tmp / "findings.txt"),
+             "--result-mode", "stream-transcript", "--", *argv],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+            env={**os.environ, "TMPDIR": str(scratch)})
+        try:
+            deadline = time.monotonic() + 30
+            while not (self.tmp / "cwd.json").exists() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assertTrue((self.tmp / "cwd.json").exists(), "the session never started")
+            started = json.loads((self.tmp / "cwd.json").read_text(encoding="utf-8"))["cwd"]
+            self.assertTrue(os.path.isdir(started))
+            proc.send_signal(signal.SIGTERM)
+            out, _ = proc.communicate(timeout=60)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+        self.assertIn("interrupted", out.decode("utf-8", "replace"))
+        self.assertEqual(os.listdir(scratch), [])
+
+    def test_with_no_read_list_a_wide_grant_is_still_refused(self):
+        """`--check-untrusted` is asked before a run is planned, when the directories do
+        not exist yet, so it judges a grant by its shape alone."""
+        home = os.path.expanduser("~")
+        self.assertEqual(review_runner.untrusted_argv_problems(_untrusted_argv()), [])
+        for grant in (os.path.abspath(os.sep), home, os.path.dirname(home), "in",
+                      os.path.abspath(os.sep) + "in" + os.sep + ".."):
+            with self.subTest(grant):
+                self.assertTrue(review_runner.untrusted_argv_problems(
+                    _untrusted_argv(add_dir=grant)), grant)
+
+    def test_every_named_directory_must_be_granted(self):
+        """A directory named to the supervisor and not granted to Claude is a session that
+        cannot read what it was sent to read, so the command is refused before launch."""
+        other = self.tmp / "inputs"
+        other.mkdir()
+        problems = " ".join(self.problems(_untrusted_argv(add_dir=str(self.tree)),
+                                          [str(self.tree), str(other)]))
+        self.assertIn(str(other), problems)
+
+    def test_a_named_directory_is_held_to_the_same_rule(self):
+        argv, tree = _untrusted_launch(self.tmp)
+        home = os.path.expanduser("~")
+        for name, named in (("the root", os.path.abspath(os.sep)),
+                            ("the home directory", home),
+                            ("an ancestor of home", os.path.dirname(home)),
+                            ("a relative path", "tree"),
+                            ("a directory that does not exist", str(self.tmp / "absent"))):
+            with self.subTest(name):
+                swapped = [named if part == str(tree) else part for part in argv]
+                res = _run("--idle", "5", "--deadline", "10", "--untrusted",
+                           "--untrusted-read", named,
+                           "--findings", str(self.tmp / "findings.txt"),
+                           "--result-mode", "stream-transcript", "--", *swapped)
+                self.assertEqual(res["status"], "error", res)
+                self.assertIn("--untrusted-read", res["reason"])
+                self.assertFalse((self.tmp / "argv.jsonl").exists(), "it launched")
+
+    def test_claude_starts_in_an_empty_directory_of_its_own(self):
+        """A hook or key helper the settings cannot take away, such as an organization's,
+        that names `./scripts/setup.sh` finds nothing there. The tree is reachable only
+        through `--add-dir`, and the directory is removed once the session ends."""
+        argv, tree = _untrusted_launch(self.tmp)
+        res = _run("--idle", "30", "--deadline", "60", "--untrusted",
+                   "--untrusted-read", str(tree),
+                   "--findings", str(self.tmp / "findings.txt"),
+                   "--result-mode", "stream-transcript", "--", *argv)
+        self.assertEqual(res["status"], "ok", res)
+        seen = json.loads((self.tmp / "cwd.json").read_text(encoding="utf-8"))
+        self.assertEqual(seen["entries"], [])
+        started = Path(os.path.realpath(seen["cwd"]))
+        for reviewed in (Path(os.path.realpath(tree)), Path(os.path.realpath(os.getcwd()))):
+            self.assertNotEqual(started, reviewed)
+            self.assertNotIn(reviewed, started.parents)
+        self.assertFalse(started.exists(), "the empty directory was left behind")
+
+    def test_a_claude_launch_given_a_working_directory_is_refused(self):
+        argv, tree = _untrusted_launch(self.tmp)
+        res = _run("--idle", "5", "--deadline", "10", "--untrusted", "--cwd", str(tree),
+                   "--untrusted-read", str(tree),
+                   "--findings", str(self.tmp / "findings.txt"),
+                   "--result-mode", "stream-transcript", "--", *argv)
+        self.assertEqual(res["status"], "error", res)
+        self.assertIn("--cwd", res["reason"])
+        self.assertFalse((self.tmp / "argv.jsonl").exists(), "it launched")
+
+    def test_a_named_directory_needs_untrusted_mode(self):
+        res = _run("--idle", "5", "--deadline", "10", "--untrusted-read", str(self.tree),
+                   "--findings", str(self.tmp / "findings.txt"),
+                   "--result-mode", "stream-transcript", "--", PY, "-c", "pass")
+        self.assertEqual(res["status"], "error", res)
+        self.assertIn("--untrusted-read", res["reason"])
+
+    def test_the_check_before_planning_takes_the_named_directories(self):
+        named = os.path.abspath(os.sep) + "cwd"
+        ok = _run("--check-untrusted", "--untrusted-read", named, "--",
+                  *_untrusted_argv(add_dir=named))
+        self.assertEqual(ok["status"], "ok", ok)
+        refused = _run("--check-untrusted", "--untrusted-read", named, "--",
+                       *_untrusted_argv(add_dir=os.path.abspath(os.sep) + "elsewhere"))
+        self.assertEqual(refused["status"], "error", refused)
+        missing = _run("--check-untrusted", "--untrusted-read", named,
+                       "--untrusted-read", os.path.abspath(os.sep) + "input", "--",
+                       *_untrusted_argv(add_dir=named))
+        self.assertEqual(missing["status"], "error", missing)
+
+
+_FAKE_CODEX_SCRIPT = '''\
+import json, pathlib, sys
+here = pathlib.Path(__file__).resolve().parent
+(here / "codex-argv.json").write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
+(here / "codex-stdin.txt").write_bytes(sys.stdin.buffer.read())
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message",
+                                                       "text": "Read it. Nothing is wrong."}}),
+      flush=True)
+print(json.dumps({"type": "turn.completed"}), flush=True)
+'''
+
+
+def _fake_codex(where: Path) -> Path:
+    """A program named ``codex`` that records its argv and its stdin, and answers as Codex's
+    JSON stream does."""
+    script = where / "fake_codex.py"
+    script.write_text(_FAKE_CODEX_SCRIPT, encoding="utf-8")
+    if os.name == "nt":
+        program = where / "codex.cmd"
+        program.write_text(f'@"{PY}" "{script}" %*\r\n', encoding="utf-8")
+    else:
+        program = where / "codex"
+        program.write_text(f'#!/bin/sh\nexec "{PY}" "{script}" "$@"\n', encoding="utf-8")
+        program.chmod(0o755)
+    return program
+
+
+def _frozen_dir() -> str:
+    """An absolute directory on every platform, outside the home directory."""
+    return str(Path(os.path.abspath(os.sep)) / "frozen-tree")
+
+
+def _confined_codex_argv(program="codex", frozen=None, prompt="Review the diff.",
+                         profile="frozen"):
+    """The confined Codex, spelled with TOML literal strings, which pass a `.cmd` shim."""
+    frozen = frozen or _frozen_dir()
+    argv = [program, "exec", "--json", "--ignore-user-config", "--ignore-rules",
+            "-c", "approval_policy='never'", "-c", f"default_permissions='{profile}'",
+            "-c", f"permissions.{profile}.filesystem={{':minimal'='read', '{frozen}'='read'}}",
+            "-c", f"permissions.{profile}.network.enabled=false",
+            "-c", "web_search='disabled'"]
+    for name in review_runner.UNTRUSTED_CODEX_DISABLED:
+        argv += ["--disable", name]
+    return argv + ["--skip-git-repo-check", "-C", frozen, "--", prompt]
+
+
+class UntrustedModeAdmitsAConfinedCodex(unittest.TestCase):
+    """`--untrusted` admits a second shape: Codex held by a permission profile to reading
+    one absolute directory, with no network, no user config or rules, and every feature that
+    reaches past the sandbox turned off. Anything that widens it is refused before launch,
+    with a reason, so an untrusted run has two models and still runs nothing it could not
+    contain."""
+
+    def test_the_confined_codex_command_passes(self):
+        self.assertEqual(review_runner.untrusted_argv_problems(_confined_codex_argv()), [])
+
+    def test_the_double_quoted_toml_spelling_passes(self):
+        # Forward slashes: in a TOML basic string a backslash starts an escape.
+        frozen = _frozen_dir().replace("\\", "/")
+        argv = _confined_codex_argv(frozen=frozen)
+        argv = [part.replace("'", '"') if part.startswith(("approval", "default", "permissions",
+                                                           "web_search")) else part
+                for part in argv]
+        self.assertIn('permissions.frozen.filesystem={":minimal"="read", "'
+                      + frozen.replace("'", '"') + '"="read"}', argv)
+        self.assertEqual(review_runner.untrusted_argv_problems(argv), [])
+
+    def test_a_windows_shim_or_executable_is_still_codex(self):
+        for program in ("codex.exe", "codex.CMD", "/usr/local/bin/codex"):
+            with self.subTest(program):
+                self.assertEqual(review_runner.untrusted_argv_problems(
+                    _confined_codex_argv(program=program)), [])
+
+    def test_every_widening_is_refused(self):
+        frozen = _frozen_dir()
+        base = _confined_codex_argv(frozen=frozen)
+        other = str(Path(os.path.abspath(os.sep)) / "other")
+        home = os.path.expanduser("~")
+        table = f"permissions.frozen.filesystem={{':minimal'='read', '{frozen}'='read'}}"
+
+        def without(*parts):
+            out = list(base)
+            for part in parts:
+                at = out.index(part)
+                del out[at - 1:at + 1]  # the flag before it, and the value
+            return out
+
+        def without_switch(flag):
+            return [part for part in base if part != flag]
+
+        def inserted(*extra):
+            cut = base.index("--")
+            return base[:cut] + list(extra) + base[cut:]
+
+        def replaced(old, new):
+            return [new if part == old else part for part in base]
+
+        def grants(body):
+            return replaced(table, "permissions.frozen.filesystem={" + body + "}")
+
+        cases = {
+            "--sandbox": inserted("--sandbox", "read-only"),
+            "-s": inserted("-s", "read-only"),
+            "--sandbox=": inserted("--sandbox=read-only"),
+            "sandbox_mode": inserted("-c", "sandbox_mode='read-only'"),
+            "no --ignore-user-config": without_switch("--ignore-user-config"),
+            "no --ignore-rules": without_switch("--ignore-rules"),
+            "a relative readable path": grants("':minimal'='read', 'frozen-tree'='read'"),
+            "a second readable path": grants(f"':minimal'='read', '{frozen}'='read', "
+                                             f"'{other}'='read'"),
+            ":root": grants(f"':minimal'='read', ':root'='read'"),
+            ":root besides": grants(f"':minimal'='read', '{frozen}'='read', ':root'='read'"),
+            "~": grants("':minimal'='read', '~'='read'"),
+            "a path under ~": grants("':minimal'='read', '~/src'='read'"),
+            "the home directory": grants(f"':minimal'='read', '{home}'='read'"),
+            "a file system root": grants(
+                f"':minimal'='read', '{os.path.abspath(os.sep)}'='read'"),
+            "a pattern": grants(f"':minimal'='read', '{frozen}*'='read'"),
+            "write access": grants(f"':minimal'='read', '{frozen}'='write'"),
+            "no :minimal": grants(f"'{frozen}'='read'"),
+            "network on": replaced("permissions.frozen.network.enabled=false",
+                                   "permissions.frozen.network.enabled=true"),
+            "no network setting": without("permissions.frozen.network.enabled=false"),
+            "web search on": replaced("web_search='disabled'", "web_search='live'"),
+            "no web search setting": without("web_search='disabled'"),
+            "approvals on request": replaced("approval_policy='never'",
+                                             "approval_policy='on-request'"),
+            "a built-in profile": replaced("default_permissions='frozen'",
+                                           "default_permissions=':read-only'"),
+            "no profile": without("default_permissions='frozen'"),
+            "--enable": inserted("--enable", "browser_use"),
+            "a feature turned on": inserted("-c", "features.apps=true"),
+            "--add-dir": inserted("--add-dir", other),
+            "a bypass": inserted("--dangerously-bypass-approvals-and-sandbox"),
+            "--full-auto": inserted("--full-auto"),
+            "a config profile": inserted("-p", "work"),
+            # Trust loads the tree's own .codex/ config, whose MCP servers start outside the
+            # sandbox.
+            "--trust": inserted("--trust"),
+            "a trusted project": inserted("-c", "projects.x.trust_level='trusted'"),
+            "an MCP server": inserted("-c", "mcp_servers.x.command='sh'"),
+            "the environment policy": inserted("-c", "shell_environment_policy.inherit=all"),
+            "a second profile setting": inserted("-c", "permissions.frozen.filesystem."
+                                                       "glob_scan_max_depth=9"),
+            "a whole permissions table": inserted("-c", "permissions={}"),
+            # The table names the directory inside a longer string, so these touch -C alone.
+            "-C elsewhere": replaced(frozen, other),
+            "no -C": without(frozen),
+            "a relative output schema": inserted("--output-schema", "schema.json"),
+            # Codex writes this file itself, outside the sandbox, over whatever is there.
+            "-o": inserted("-o", other),
+            "--output-last-message=": inserted(f"--output-last-message={other}"),
+            "no --": [part for part in base if part != "--"],
+            "two after --": base + ["second"],
+            "a word before --": inserted("resume"),
+            "another subcommand": [base[0], "review"] + base[2:],
+            "a global flag before exec": [base[0], "-c", "x=1"] + base[1:],
+        }
+        for name in review_runner.UNTRUSTED_CODEX_DISABLED:
+            cases[f"--disable {name} missing"] = without(name)
+        for name, argv in cases.items():
+            with self.subTest(name):
+                problems = review_runner.untrusted_argv_problems(argv)
+                self.assertTrue(problems, argv)
+                self.assertTrue(all(isinstance(p, str) and p for p in problems))
+
+    def test_a_feature_may_be_switched_off_as_a_setting_too(self):
+        base = _confined_codex_argv()
+        at = base.index("view_image")
+        argv = base[:at - 1] + ["-c", "features.view_image=false"] + base[at + 1:]
+        self.assertEqual(review_runner.untrusted_argv_problems(argv), [])
+
+    def test_the_readable_directory_must_be_the_launch_directory(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as e:
+            argv = _confined_codex_argv(frozen=d)
+            self.assertEqual(review_runner.untrusted_argv_problems(argv, d), [])
+            problems = review_runner.untrusted_argv_problems(argv, e)
+            self.assertTrue(any("launched in" in p for p in problems), problems)
+
+    def test_the_sandbox_flag_is_refused_for_the_reason(self):
+        problems = " ".join(review_runner.untrusted_argv_problems(
+            _confined_codex_argv()[:-2] + ["-c", "sandbox_mode='read-only'", "--", "x"]))
+        self.assertIn("older sandbox", problems)
+
+    def test_the_confined_codex_runs_with_its_argv_unchanged_and_its_task_on_stdin(self):
+        with tempfile.TemporaryDirectory() as d:
+            where = Path(d)
+            tree = where / "tree"
+            tree.mkdir()
+            program = _fake_codex(where)
+            task = where / "payload.md"
+            task.write_text("Review src/a.py for defects.\n", encoding="utf-8")
+            argv = _confined_codex_argv(program=str(program), frozen=str(tree),
+                                        prompt="Your task is in the stdin block.")
+            res = _run("--idle", "30", "--deadline", "60", "--untrusted", "--cwd", str(tree),
+                       "--stdin-file", str(task),
+                       "--findings", str(where / "findings.txt"),
+                       "--result-mode", "stream-transcript", "--", *argv)
+            self.assertEqual(res["status"], "ok", res)
+            self.assertEqual(json.loads((where / "codex-argv.json").read_text(
+                encoding="utf-8")), argv[1:])
+            self.assertEqual((where / "codex-stdin.txt").read_text(encoding="utf-8"),
+                             "Review src/a.py for defects.\n")
+
+    def test_without_a_stdin_file_the_reviewer_reads_an_empty_stdin(self):
+        with tempfile.TemporaryDirectory() as d:
+            where = Path(d)
+            tree = where / "tree"
+            tree.mkdir()
+            program = _fake_codex(where)
+            res = _run("--idle", "30", "--deadline", "60", "--untrusted", "--cwd", str(tree),
+                       "--findings", str(where / "findings.txt"),
+                       "--result-mode", "stream-transcript", "--",
+                       *_confined_codex_argv(program=str(program), frozen=str(tree)))
+            self.assertEqual(res["status"], "ok", res)
+            self.assertEqual((where / "codex-stdin.txt").read_bytes(), b"")
+
+    def test_a_profile_for_another_directory_than_cwd_is_never_launched(self):
+        with tempfile.TemporaryDirectory() as d:
+            where = Path(d)
+            (where / "tree").mkdir()
+            program = _fake_codex(where)
+            res = _run("--idle", "5", "--deadline", "10", "--untrusted",
+                       "--cwd", str(where / "tree"),
+                       "--findings", str(where / "findings.txt"),
+                       "--result-mode", "stream-transcript", "--",
+                       *_confined_codex_argv(program=str(program), frozen=str(where)))
+            self.assertEqual(res["status"], "error", res)
+            self.assertIn("untrusted mode refuses this command", res["reason"])
+            self.assertFalse((where / "codex-argv.json").exists())
+
+    def test_a_missing_stdin_file_is_refused_before_launch(self):
+        with tempfile.TemporaryDirectory() as d:
+            where = Path(d)
+            program = _fake_codex(where)
+            res = _run("--idle", "5", "--deadline", "10", "--cwd", str(where),
+                       "--stdin-file", str(where / "absent.md"),
+                       "--findings", str(where / "findings.txt"),
+                       "--result-mode", "stream-transcript", "--",
+                       *_confined_codex_argv(program=str(program), frozen=str(where)))
+            self.assertEqual(res["status"], "error", res)
+            self.assertIn("--stdin-file", res["reason"])
+            self.assertFalse((where / "codex-argv.json").exists())
+
+    def test_the_check_alone_judges_the_confined_codex(self):
+        ok = _run("--check-untrusted", "--", *_confined_codex_argv())
+        self.assertEqual(ok["status"], "ok", ok)
+        refused = _run("--check-untrusted", "--", *_confined_codex_argv()[:-2],
+                       "-s", "read-only", "--", "x")
+        self.assertEqual(refused["status"], "error")
+
 
 if __name__ == "__main__":
     unittest.main()

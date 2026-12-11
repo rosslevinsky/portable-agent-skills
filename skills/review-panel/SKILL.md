@@ -110,7 +110,15 @@ somebody changing them, and no step of a run sends you there.
    is a JSON object is a job, any other file is the statement. Text becomes a job by the
    interview in `references/job.md`, which holds that interview, the defaults for a run
    with no user to answer, the restatement the owner confirms, and the `job.json` format
-   you write the job in.
+   you write the job in. To review one change rather than a tree, the driver's `pr-job`
+   command writes the job from the base and head commits (`references/job.md`, PR mode).
+   That job is set for speed: callers in `support`, no coverage round, no code run
+   (`execution: false`) and duplicates merged by the engine (`grouping: "code"`). It
+   also runs only with `--untrusted` unless `pr-job` was given `--trusted`. Each setting
+   gives up a check, so a whole-tree sweep sets them only if it can do without missing-test
+   findings, reproduced verdicts and a model merging near-duplicates. Such a job plans no
+   capability probe and runs no merge or merge check, so its preview and progress log show
+   neither.
    **Two refusals are yours to get right**, because both are about where files sit rather
    than about what the job says. `root` is **absolute**: the job file is copied into the run
    directory and the tree does not move with it, so a relative root is refused, as is a root
@@ -120,7 +128,7 @@ somebody changing them, and no step of a run sends you there.
    committed run is refused by name rather than deleted.
 
 2. **Run it.** Write the adapter config first — one JSON file naming, per lane, the
-   runtime, the model, how many workers run at once (`slots`, two unless the owner picks
+   runtime, the model, how many workers run at once (`slots`, four unless the owner picks
    another number when you ask), and the command line to launch a worker with in each of the two permission
    modes. `references/dispatch.md` gives its shape and a worked example. Lanes A
    and B are what makes rule 3 true, so give them **two runtimes** where the host has two.
@@ -134,6 +142,9 @@ somebody changing them, and no step of a run sends you there.
        --rundir <dir> --adapter <adapter.json> --go
    ```
 
+   `--slots N` and `--writers N` replace the adapter's values for one invocation. A lane
+   defaults to 4 slots and the run to 1 writer; a job with `execution: false` has no
+   write-capable unit, so `writers` limits nothing there.
    Without `--go` it plans, prints the preview and exits 0 having spawned nothing; it never
    reads stdin. The preview counts one **capability probe** beside the readers — the single
    unit per run that establishes whether the tree builds and whether its tests run, which
@@ -144,11 +155,23 @@ somebody changing them, and no step of a run sends you there.
    create the drain file it names on its first line: claiming stops, what is running
    finishes, and the run exits resumable — on every platform and at any point.
 
+   **Code the owner does not trust runs nowhere.** Add `--untrusted` to the command, and
+   to every resume, which is refused without it. The run then executes nothing from the
+   tree: no capability probe, no reproduction, and a job with `test_patches` on is refused.
+   Each lane gives only a `read_only` command: a Claude session that can read and search
+   and loads no connector, no project setting and no hook, or a Codex session its sandbox
+   holds to reading the directory it works in (`references/dispatch.md` spells both). The
+   supervisor refuses any other command at every launch. Where this machine cannot enforce
+   Codex's confinement, that lane runs Claude, and the run says why and credits one model.
+   If Claude cannot be reached, the run pauses; nothing falls back to a command that can
+   run code. The report and the fix brief say that nothing was run.
+
    **A finished run wrote `report.md`, and the driver's last line names it.** Exit 0 alone
-   does not say so: a drained run and a `--go`-less preview exit 0 too, having written no
-   report. The other two exits are not the same thing either. A **stop** is resumable —
-   an attempt whose outcome cannot be proven, a storage fault, a host refusal, a spent time
-   budget — so put right what the message names and run the same command again; where it
+   does not say so: a run drained on request and a `--go`-less preview exit 0 too, having
+   written no report; a drained or stopped run says so on its last line. The other two
+   exits are not the same thing either. A **stop** (exit 3) is resumable — an attempt whose
+   outcome cannot be proven, a storage fault, a host refusal, a provider outage, a spent
+   time budget — so put right what the message names and run the same command again; where it
    names a unit, `resolve-attempt` and `resolve-unit` are the two ways to answer it, in
    `references/dispatch.md`. A **refusal** is not resumable: the snapshot changing under the
    readers is the one to expect, and nothing read against it can be trusted, so that run

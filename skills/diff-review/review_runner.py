@@ -57,6 +57,7 @@ import io
 import itertools
 import json
 import math
+import ntpath
 import os
 import re
 import shutil
@@ -64,6 +65,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -1195,6 +1197,602 @@ def _payload_complete(mode, state, lock):
     return False
 
 
+# --- untrusted mode -----------------------------------------------------------
+# `--untrusted` launches only a Claude session that can read and search files and do
+# nothing else, or a Codex session the operating system confines to reading one
+# directory, so a review of code the operator does not trust runs none of it. The check
+# reads the FINAL argv, after every marker is filled, because a backend's `args` or a
+# schema could otherwise add a flag after the caller's own command was judged.
+#
+# An allow-list, not a deny-list: a flag this list does not know is refused, so a flag a
+# later CLI adds that widens the session cannot pass by being new.
+UNTRUSTED_PROGRAM = "claude"
+UNTRUSTED_TOOLS = ("Read", "Grep", "Glob")
+UNTRUSTED_MCP_CONFIG = {"mcpServers": {}}
+# No source at all, spelled `--setting-sources=` or `--setting-sources ""`. The project and
+# local sources are files in the reviewed tree, whose hooks Claude Code runs as shell
+# commands. The user's own file can hold an API key helper, which no hook switch turns
+# off, and read grants (`additionalDirectories`, Read allow rules) that reach past the
+# tree. Managed settings cannot be dropped from the command line, which is why the session
+# also starts in an empty directory: a relative path in a managed hook finds nothing.
+UNTRUSTED_SETTING_SOURCES = ""
+# Hooks an enabled plugin defines run as shell commands too, and one may start a script in
+# the reviewed tree. Flag settings outrank every file source, so this turns off hooks from
+# all of them. Exactly this and nothing else: another key could name a command, such as an
+# API key helper.
+UNTRUSTED_SETTINGS = {"disableAllHooks": True}
+_UNTRUSTED_SWITCHES = frozenset({
+    "-p", "--print", "--verbose", "--include-partial-messages", "--strict-mcp-config",
+    "--no-session-persistence", "--disable-slash-commands"})
+_UNTRUSTED_VALUED = frozenset({
+    "--tools", "--mcp-config", "--setting-sources", "--settings", "--output-format", "--model",
+    "--fallback-model", "--permission-mode", "--permission-prompts", "--json-schema",
+    "--append-system-prompt", "--system-prompt", "--max-turns", "--effort",
+    "--max-budget-usd", "--session-id"})
+# These take several values, up to the next flag.
+_UNTRUSTED_LISTS = frozenset({"--add-dir", "--disallowedTools", "--disallowed-tools"})
+# Every permission mode that does not approve anything on its own. The tool list already
+# holds no tool that writes or runs, so this is a second wall, not the first.
+_UNTRUSTED_PERMISSION_MODES = frozenset({"default", "manual", "plan", "dontAsk"})
+
+
+def _program_name(program):
+    """The program's bare name, as a Windows shim or executable spells it too."""
+    name = os.path.basename(program).lower()
+    for suffix in (".exe", ".cmd", ".bat"):
+        if name.endswith(suffix):
+            return name[:-len(suffix)]
+    return name
+
+
+def _is_json_value(value, wanted):
+    """Whether ``value`` is the JSON ``wanted``, inline or as an absolute path to a file
+    holding it. A relative path is refused: the supervisor reads it from its own working
+    directory and the reviewer from the one it starts in, so the two could read different
+    files."""
+    try:
+        if _json_equal(json.loads(value), wanted):
+            return True
+    except (ValueError, RecursionError):
+        pass
+    if not _fully_qualified(value):
+        return False
+    try:
+        return _json_equal(json.loads(Path(value).read_text(encoding="utf-8")), wanted)
+    except (OSError, ValueError, RecursionError):
+        return False
+
+
+def _json_equal(found, wanted):
+    """Equal as JSON values, type included. Python's ``==`` takes ``1`` and ``1.0`` for
+    ``True``; Claude takes only a boolean for a switch and drops any other value, so a
+    switch spelled ``1`` would pass a plain comparison and turn nothing off."""
+    if type(found) is not type(wanted):
+        return False
+    if isinstance(wanted, dict):
+        return (found.keys() == wanted.keys()
+                and all(_json_equal(found[key], wanted[key]) for key in wanted))
+    if isinstance(wanted, list):
+        return (len(found) == len(wanted)
+                and all(_json_equal(a, b) for a, b in zip(found, wanted)))
+    return found == wanted
+
+
+def _path_parts(path):
+    """``path``'s parts, split at either slash, so a Windows spelling is read too."""
+    return [part for part in re.split(r"[\\/]+", path) if part]
+
+
+def _fully_qualified(path, pathmod=os.path):
+    """Whether ``path`` names one place whatever the current drive: absolute, and on
+    Windows with a drive or share as well. Python before 3.13 calls `\\review` absolute,
+    and it names a different directory once the session starts on another drive."""
+    if not pathmod.isabs(path):
+        return False
+    return pathmod is not ntpath or bool(ntpath.splitdrive(path)[0])
+
+
+def _same_place(a, b):
+    """Whether two resolved paths are one directory: by file identity where both exist,
+    since a volume's case rules are its own, and by name where either does not."""
+    try:
+        return os.path.samestat(os.stat(a), os.stat(b))
+    except OSError:
+        return os.path.normcase(a) == os.path.normcase(b)
+
+
+def _same_or_inside(path, directory):
+    """Whether resolved ``path`` is ``directory`` or lies under it: some directory on the
+    way from ``path`` up to its root is ``directory``."""
+    while True:
+        if _same_place(path, directory):
+            return True
+        parent = os.path.dirname(path)
+        if parent == path:
+            return False
+        path = parent
+
+
+def _too_wide(resolved):
+    """Why a resolved directory is too wide to grant a reviewer, or ``None``: the root of a
+    drive, the home directory, or a directory holding the home directory."""
+    if os.path.dirname(resolved) == resolved:
+        return "is the root of the file system"
+    home = os.path.expanduser("~")
+    if home != "~" and _same_or_inside(os.path.realpath(home), resolved):
+        return "is the home directory or holds it"
+    return None
+
+
+def untrusted_read_problems(directory, *, exists=True):
+    """Why ``directory`` cannot be one a read-only Claude is let read, or ``[]``: it must be
+    absolute, climb nowhere, and be neither a root nor the home directory nor above it.
+    ``exists`` asks that it be a directory now, which a launch does and the check made
+    before a run is planned cannot."""
+    if not directory or not _fully_qualified(directory, os.path):
+        return [f"{directory!r} is not an absolute path with its drive"]
+    if ".." in _path_parts(directory):
+        return [f"{directory} climbs with `..`"]
+    resolved = os.path.realpath(directory)
+    wide = _too_wide(resolved)
+    if wide:
+        return [f"{directory} {wide}"]
+    if exists and not os.path.isdir(resolved):
+        return [f"{directory} is not a directory"]
+    return []
+
+
+def untrusted_argv_problems(cmd, cwd=None, reads=None):
+    """Why ``cmd`` is neither a read-only Claude session with no connectors nor a confined,
+    read-only Codex session, or ``[]``. ``cwd`` is the directory the session is launched
+    in, where the caller knows it: a confined Codex may read that directory and no other.
+    ``reads`` is the list of directories the caller let a Claude session read; ``None``
+    judges each ``--add-dir`` by its shape alone."""
+    if not cmd:
+        return ["there is no command"]
+    if _program_name(cmd[0]) == UNTRUSTED_CODEX_PROGRAM:
+        return untrusted_codex_problems(cmd, cwd)
+    return _untrusted_claude_problems(cmd, reads)
+
+
+def _untrusted_claude_problems(cmd, reads=None):
+    """Why ``cmd`` is not a read-only Claude session with no connectors, or ``[]``.
+
+    The shape it admits: ``claude`` with ``--tools "Read,Grep,Glob"``,
+    ``--strict-mcp-config``, ``--mcp-config`` naming the empty server list,
+    ``--setting-sources=`` naming no source, ``--settings '{"disableAllHooks":true}'``,
+    an ``--add-dir`` for each directory in ``reads`` and for nothing outside them, other
+    flags from the allow-list above, then ``--`` and the prompt as the one argument after
+    it. ``--mcp-config`` takes several values, so a prompt anywhere but after ``--`` would
+    be read as a second config.
+    """
+    if not cmd:
+        return ["there is no command"]
+    problems = []
+    if _program_name(cmd[0]) != UNTRUSTED_PROGRAM:
+        problems.append(f"the program is {os.path.basename(cmd[0])!r}; untrusted mode "
+                        f"launches only {UNTRUSTED_PROGRAM}, with a tool list that holds "
+                        f"reading and searching alone, or a confined "
+                        f"{UNTRUSTED_CODEX_PROGRAM}")
+    rest = list(cmd[1:])
+    if "--" not in rest:
+        problems.append("there is no `--` before the prompt; --mcp-config takes several "
+                        "values and would read the prompt as one")
+        options, after = rest, []
+    else:
+        cut = rest.index("--")
+        options, after = rest[:cut], rest[cut + 1:]
+        if len(after) != 1 or not after[0].strip():
+            problems.append(f"exactly one argument, the prompt, must follow `--` "
+                            f"(found {len(after)})")
+    seen = {}
+    i = 0
+    while i < len(options):
+        part = options[i]
+        flag, eq, inline = part.partition("=") if part.startswith("--") else (part, "", "")
+        if flag in _UNTRUSTED_SWITCHES and not eq:
+            seen.setdefault(flag, []).append(None)
+            i += 1
+        elif flag in _UNTRUSTED_VALUED:
+            if eq:
+                value, i = inline, i + 1
+            elif i + 1 < len(options) and not options[i + 1].startswith("-"):
+                value, i = options[i + 1], i + 2
+            else:
+                problems.append(f"{flag} has no value")
+                i += 1
+                continue
+            seen.setdefault(flag, []).append(value)
+        elif flag in _UNTRUSTED_LISTS:
+            values = [inline] if eq else []
+            i += 1
+            while not eq and i < len(options) and not options[i].startswith("-"):
+                values.append(options[i])
+                i += 1
+            # Claude takes the flag that follows an empty list as the list's first value,
+            # so `--add-dir --strict-mcp-config` would silently drop the strict flag.
+            if not values or not all(values):
+                problems.append(f"{flag} has no value")
+            seen.setdefault(flag, []).extend(values)
+        elif part.startswith("-"):
+            problems.append(f"{flag} is not a flag untrusted mode admits")
+            i += 1
+        else:
+            problems.append(f"{part!r} stands before `--` as an argument of its own; the "
+                            f"prompt goes after `--`, and anything else here could be "
+                            f"read as a second server config")
+            i += 1
+    for flag in _UNTRUSTED_VALUED:
+        if len(seen.get(flag, ())) > 1:
+            problems.append(f"{flag} is given more than once")
+    tools = seen.get("--tools", [])
+    named = sorted(t for t in re.split(r"[,\s]+", tools[0]) if t) if tools else []
+    if named != sorted(UNTRUSTED_TOOLS):
+        problems.append(f"--tools must be exactly {','.join(UNTRUSTED_TOOLS)} "
+                        f"(found {tools[0] if tools else 'nothing'})")
+    if "--strict-mcp-config" not in seen:
+        problems.append("--strict-mcp-config is missing, so the user's own MCP connectors "
+                        "would load beside the read tools")
+    configs = seen.get("--mcp-config", [])
+    if len(configs) != 1 or not _is_json_value(configs[0], UNTRUSTED_MCP_CONFIG):
+        problems.append('--mcp-config must name the empty server list, {"mcpServers":{}}, '
+                        'inline or as an absolute path to a file holding it')
+    sources = seen.get("--setting-sources", [])
+    if sources != [UNTRUSTED_SETTING_SOURCES]:
+        problems.append("--setting-sources must name no source (--setting-sources=): the "
+                        "project and local settings are files in the reviewed tree whose "
+                        "hooks run commands, and the user's own can hold an API key helper "
+                        "and read grants beyond the tree")
+    grants = seen.get("--add-dir", [])
+    allowed = None if reads is None else [os.path.realpath(r) for r in reads]
+    for grant in grants:
+        shape = untrusted_read_problems(grant, exists=False)
+        if shape:
+            problems.extend(f"--add-dir {problem}" for problem in shape)
+        elif allowed is not None and not any(
+                _same_or_inside(os.path.realpath(grant), r) for r in allowed):
+            problems.append(f"--add-dir {grant} is not a directory named with "
+                            f"--untrusted-read, so the session could read outside what it "
+                            f"was sent to review")
+    for named in reads or ():
+        if not any(_same_place(os.path.realpath(grant), os.path.realpath(named))
+                   for grant in grants):
+            problems.append(f"--untrusted-read {named} has no --add-dir, so the session "
+                            f"could not read it; Claude starts in an empty directory")
+    settings = seen.get("--settings", [])
+    if len(settings) != 1 or not _is_json_value(settings[0], UNTRUSTED_SETTINGS):
+        problems.append('--settings must be exactly {"disableAllHooks":true}, inline or as '
+                        'an absolute path to a file holding it, with true a JSON boolean: '
+                        'hooks from plugins run commands')
+    for mode in seen.get("--permission-mode", []):
+        if mode not in _UNTRUSTED_PERMISSION_MODES:
+            problems.append(f"--permission-mode {mode} approves actions on its own")
+    return problems
+
+
+# --- the confined Codex ---------------------------------------------------------------
+# Codex can read only through its shell, so an untrusted Codex is held by a permission
+# profile, which the operating system enforces on every command the session runs: read
+# access to the minimal system paths and to ONE absolute directory, no write, no network.
+# `--sandbox` and `sandbox_mode` each replace that profile with the older sandbox, whose
+# read-only mode reads the whole home directory, so neither is admitted in any spelling.
+# The user's config and rules files are skipped, and every feature that reaches outside the
+# machine or past the sandbox is switched off by name. An allow-list again: a flag, a
+# setting or a feature switch it does not know is refused.
+UNTRUSTED_CODEX_PROGRAM = "codex"
+# Each reaches past the profile: a connector, a plugin, a browser, the desktop, an image
+# service, a tool installer, a hook, or a harness tool that opens a file itself rather than
+# through the sandboxed shell. An unknown name makes Codex refuse to start, which fails
+# closed.
+UNTRUSTED_CODEX_DISABLED = (
+    "apps", "plugins", "remote_plugin", "browser_use", "browser_use_external",
+    "in_app_browser", "computer_use", "image_generation", "tool_suggest",
+    "skill_mcp_dependency_install", "hooks", "view_image")
+_CODEX_SWITCHES = frozenset({"--json", "--ignore-user-config", "--ignore-rules",
+                             "--skip-git-repo-check", "--ephemeral"})
+# No `-o`/`--output-last-message`: Codex writes that file itself, outside the sandbox, over
+# whatever is there.
+_CODEX_VALUED = frozenset({"-c", "--config", "--disable", "-m", "--model", "--output-schema",
+                           "-C", "--cd", "--color"})
+# The settings it admits besides the profile's own, each fixed to the value that keeps the
+# session closed, or free where any value only picks the model.
+_CODEX_FIXED = {"approval_policy": "never", "web_search": "disabled"}
+_CODEX_FREE = frozenset({"model", "model_reasoning_effort"})
+_CODEX_PROFILE_NAME = re.compile(r"[A-Za-z0-9_-]+\Z")
+_CODEX_MINIMAL = ":minimal"
+# A profile path holding one of these is a pattern, not one directory.
+_GLOB_CHARACTERS = frozenset("*?[]{}")
+
+
+def _toml_string(text, at):
+    """The TOML string starting at ``text[at]`` and the index after it, or ``None``."""
+    quote = text[at:at + 1]
+    if quote == "'":
+        end = text.find("'", at + 1)
+        if end < 0 or "\n" in text[at + 1:end]:
+            return None
+        return text[at + 1:end], end + 1
+    if quote != '"':
+        return None
+    i = at + 1
+    while i < len(text):
+        if text[i] == "\\":
+            i += 2
+            continue
+        if text[i] == '"':
+            try:
+                return json.loads(text[at:i + 1]), i + 1
+            except ValueError:
+                return None
+        i += 1
+    return None
+
+
+def _toml_value(text):
+    """A ``-c`` value as Codex reads it: TOML where it parses, else the raw text.
+
+    Only the shapes this check admits are parsed: a string, a boolean, and an inline table
+    of string keys to strings. Anything else is returned as ``_UNPARSED``, which no rule
+    accepts, so a value this reads differently from Codex is refused, never admitted.
+    """
+    text = text.strip()
+    if text in ("true", "false"):
+        return text == "true"
+    if text[:1] in ("'", '"'):
+        found = _toml_string(text, 0)
+        return found[0] if found and found[1] == len(text) else _UNPARSED
+    if text[:1] == "{":
+        table, i = {}, 1
+        while True:
+            while i < len(text) and text[i] in " \t":
+                i += 1
+            if text[i:i + 1] == "}" and not table:
+                return table if i + 1 == len(text) else _UNPARSED
+            key = _toml_string(text, i)
+            if key is None:
+                bare = re.match(r"[A-Za-z0-9_-]+", text[i:])
+                if not bare:
+                    return _UNPARSED
+                key = (bare.group(0), i + bare.end())
+            name, i = key
+            match = re.match(r"[ \t]*=[ \t]*", text[i:])
+            if not match:
+                return _UNPARSED
+            value = _toml_string(text, i + match.end())
+            if value is None or name in table:
+                return _UNPARSED
+            table[name], i = value
+            match = re.match(r"[ \t]*([,}])", text[i:])
+            if not match:
+                return _UNPARSED
+            i += match.end()
+            if match.group(1) == "}":
+                return table if i == len(text) else _UNPARSED
+    # Not TOML Codex would parse as anything this admits; a bare word is Codex's literal.
+    return text if re.fullmatch(r"[A-Za-z0-9_.:-]+", text) else _UNPARSED
+
+
+_UNPARSED = object()
+
+
+def _same_directory_path(one, two):
+    """Whether two absolute paths name one directory, spelled alike or resolved alike."""
+    try:
+        return (os.path.normcase(os.path.normpath(one)) == os.path.normcase(os.path.normpath(two))
+                or os.path.realpath(one) == os.path.realpath(two))
+    except (OSError, ValueError):
+        return False
+
+
+def _readable_directory_problem(path):
+    """Why ``path`` is not one absolute directory a confined session may read, or ``None``."""
+    if path.startswith(("~", ":")):
+        return f"{path!r} is a special path, not one directory"
+    if not os.path.isabs(path):
+        return (f"{path!r} is relative, and the session would resolve it against a "
+                f"directory of its own choosing")
+    if set(path) & _GLOB_CHARACTERS:
+        return f"{path!r} is a pattern, not one directory"
+    if ".." in re.split(r"[\\/]", path):
+        return f"{path!r} climbs with `..`"
+    normal = os.path.normpath(path)
+    if os.path.dirname(normal) == normal:
+        return f"{path!r} is the root of a file system"
+    home = os.path.expanduser("~")
+    if home != "~":
+        mine, theirs = (os.path.normcase(os.path.realpath(p)) for p in (normal, home))
+        if theirs == mine or theirs.startswith(os.path.join(mine, "")):
+            return f"{path!r} holds the home directory"
+    return None
+
+
+def untrusted_codex_problems(cmd, cwd=None):
+    """Why ``cmd`` is not a confined, read-only Codex session, or ``[]``.
+
+    The shape it admits::
+
+        codex exec --json --ignore-user-config --ignore-rules
+            -c approval_policy='never' -c default_permissions='<p>'
+            -c "permissions.<p>.filesystem={':minimal'='read', '<DIR>'='read'}"
+            -c permissions.<p>.network.enabled=false -c web_search='disabled'
+            --disable <each of UNTRUSTED_CODEX_DISABLED> --skip-git-repo-check
+            -C <DIR> -- "<prompt>"
+
+    ``<DIR>`` is one absolute directory, and where ``cwd`` is given it must be that one.
+    The prompt follows ``--`` so that no word of it can be read as a subcommand.
+    """
+    problems = []
+    if len(cmd) < 2 or cmd[1] != "exec":
+        problems.append("a confined codex runs `codex exec` and no other subcommand")
+    rest = list(cmd[2:])
+    if "--" not in rest:
+        problems.append("there is no `--` before the prompt")
+        options, after = rest, []
+    else:
+        cut = rest.index("--")
+        options, after = rest[:cut], rest[cut + 1:]
+        if len(after) != 1 or not after[0].strip():
+            problems.append(f"exactly one argument, the prompt, must follow `--` "
+                            f"(found {len(after)})")
+    seen, settings, disabled = set(), {}, set()
+    i = 0
+    while i < len(options):
+        part = options[i]
+        flag, eq, inline = part.partition("=") if part.startswith("--") else (part, "", "")
+        if flag in _CODEX_SWITCHES and not eq:
+            seen.add(flag)
+            i += 1
+            continue
+        if flag not in _CODEX_VALUED:
+            problems.append(f"{flag!r} is not a flag a confined codex admits"
+                            if part.startswith("-") else
+                            f"{part!r} stands before `--` as an argument of its own, where "
+                            f"codex could read it as a subcommand")
+            i += 1
+            continue
+        if eq:
+            value, i = inline, i + 1
+        elif i + 1 < len(options):
+            value, i = options[i + 1], i + 2
+        else:
+            problems.append(f"{flag} has no value")
+            break
+        if flag == "--disable":
+            disabled.add(value)
+        elif flag in ("-c", "--config"):
+            key, sep, raw = value.partition("=")
+            if not sep or not key or key != key.strip():
+                problems.append(f"-c {value!r} is not a key=value setting")
+            elif key in settings:
+                problems.append(f"-c {key} is given more than once")
+            else:
+                settings[key] = _toml_value(raw)
+        else:
+            canonical = {"--model": "-m", "--cd": "-C"}.get(
+                flag, flag)
+            if canonical in settings:
+                problems.append(f"{flag} is given more than once")
+            settings[canonical] = value
+    for flag, what in (("--ignore-user-config", "the user's config, with its servers and "
+                                                "hooks,"),
+                       ("--ignore-rules", "the execution rules of the user and the tree")):
+        if flag not in seen:
+            problems.append(f"{flag} is missing, so {what} would load")
+    for key, wanted in _CODEX_FIXED.items():
+        if settings.get(key) != wanted:
+            problems.append(f"-c {key} must be {wanted!r}")
+    profile = settings.get("default_permissions")
+    if not isinstance(profile, str) or not _CODEX_PROFILE_NAME.match(profile):
+        problems.append("-c default_permissions must name the session's own permission "
+                        "profile, defined in this command")
+        profile = None
+    filesystem = settings.get(f"permissions.{profile}.filesystem") if profile else None
+    readable = None
+    if not isinstance(filesystem, dict):
+        problems.append(f"-c permissions.{profile or '<profile>'}.filesystem must be an "
+                        f"inline table granting read to {_CODEX_MINIMAL!r} and one absolute "
+                        f"directory")
+    else:
+        others = [path for path in filesystem if path != _CODEX_MINIMAL]
+        if filesystem.get(_CODEX_MINIMAL) != "read":
+            problems.append(f"the profile must grant {_CODEX_MINIMAL!r} read")
+        if len(others) != 1:
+            problems.append(f"the profile must grant exactly one directory besides "
+                            f"{_CODEX_MINIMAL!r} (found {len(others)})")
+        for path in others:
+            if filesystem[path] != "read":
+                problems.append(f"the profile grants {path!r} {filesystem[path]!r}, not read")
+            reason = _readable_directory_problem(path)
+            if reason:
+                problems.append(reason)
+        if len(others) == 1:
+            readable = others[0]
+    if profile and settings.get(f"permissions.{profile}.network.enabled") is not False:
+        problems.append(f"-c permissions.{profile}.network.enabled must be false")
+    admitted = set(_CODEX_FIXED) | _CODEX_FREE | {"-m", "-C", "--output-schema",
+                                                  "--color", "default_permissions"}
+    if profile:
+        admitted |= {f"permissions.{profile}.filesystem",
+                     f"permissions.{profile}.network.enabled"}
+    for key, value in settings.items():
+        if key.startswith("features."):
+            # Switching a feature off narrows the session; on is never admitted.
+            if value is not False:
+                problems.append(f"-c {key} turns a feature on")
+            else:
+                disabled.add(key[len("features."):])
+        elif key not in admitted:
+            problems.append(f"-c {key} is not a setting a confined codex admits"
+                            + ("; it replaces the permission profile with the older "
+                               "sandbox" if key == "sandbox_mode" else ""))
+    missing = [name for name in UNTRUSTED_CODEX_DISABLED if name not in disabled]
+    if missing:
+        problems.append(f"these features reach past the sandbox and must be switched off: "
+                        f"{', '.join(f'--disable {name}' for name in missing)}")
+    if "--output-schema" in settings and not os.path.isabs(settings["--output-schema"]):
+        problems.append("--output-schema must be an absolute path: relative, it names a file "
+                        "in the reviewed tree")
+    cd = settings.get("-C")
+    if cd is None:
+        problems.append("-C is missing; the session's working directory must be the "
+                        "directory it may read")
+    elif readable is not None and not _same_directory_path(cd, readable):
+        problems.append(f"-C {cd!r} is not the directory the profile lets it read")
+    if cwd is not None and readable is not None and not _same_directory_path(
+            os.path.abspath(cwd), readable):
+        problems.append(f"the profile lets the session read {readable!r}, which is not the "
+                        f"directory it is launched in")
+    return problems
+
+
+# Characters cmd.exe acts on when it re-reads a batch file's command line. Python's quoting
+# leaves an argument without a space unquoted, so `Review&whoami` would start a second
+# command.
+_BATCH_SPECIALS = frozenset('&|<>^%!"\r\n')
+
+
+def untrusted_batch_problems(cmd):
+    """Why ``cmd``, whose program is already resolved, cannot go through a ``.cmd`` or
+    ``.bat`` shim intact, or ``[]``. Windows starts a batch file through cmd.exe, which
+    reparses the arguments; an argument holding none of its special characters reaches the
+    program as it was judged. Inline JSON holds quotes, so a shim needs the file form."""
+    if not cmd[0].lower().endswith((".cmd", ".bat")):
+        return []
+    return [f"argument {n} holds {''.join(sorted(set(part) & _BATCH_SPECIALS))!r}, which "
+            f"cmd.exe reinterprets when it starts {os.path.basename(cmd[0])}; name JSON by "
+            f"file and keep these characters out of the prompt"
+            for n, part in enumerate(cmd[1:], 1) if set(part) & _BATCH_SPECIALS]
+
+
+def _check_untrusted_command(argv):
+    """`--check-untrusted -- <argv>`: judge an argv as `--untrusted` would and launch
+    nothing, so an engine can refuse a command before it plans a run around it."""
+    cmd = argv[argv.index("--") + 1:] if "--" in argv else []
+    head = argv[1:argv.index("--")] if "--" in argv else argv[1:]
+    # `--untrusted-read <dir>`, repeatable: the directories a launch will name. They need
+    # not exist yet, since this is asked before the run that makes them is planned.
+    reads, problems = [], []
+    while head:
+        if head[0] == "--untrusted-read" and len(head) > 1:
+            reads.append(head[1])
+            problems.extend(f"--untrusted-read {problem}"
+                            for problem in untrusted_read_problems(head[1], exists=False))
+            head = head[2:]
+        else:
+            problems.append(f"{head[0]!r} is not an option of --check-untrusted")
+            head = head[1:]
+    problems += untrusted_argv_problems(cmd, reads=reads if reads else None)
+    if cmd and not problems:
+        # Only the resolved name is read, never run, so a lookup that may search the
+        # current directory decides nothing here but whether a shim's rules apply.
+        program = cmd[0] if os.path.dirname(cmd[0]) else (shutil.which(cmd[0]) or cmd[0])
+        problems = untrusted_batch_problems([program, *cmd[1:]])
+    if problems:
+        return _emit("error", reason="untrusted mode refuses this command: "
+                                     + "; ".join(problems))
+    return _emit("ok")
+
+
 class _Refused(Exception):
     """A request this supervisor will not start, carrying the reason as its message."""
 
@@ -1289,6 +1887,27 @@ def _preflight(args, backend=None):
     if schema_error is not None:
         raise _Refused(schema_error)
 
+    # After every marker is filled and before the program is resolved: what is judged is
+    # what would run, and a refused command never reaches a PATH lookup.
+    reads = getattr(args, "untrusted_read", None) or []
+    if reads and not getattr(args, "untrusted", False):
+        raise _Refused("--untrusted-read is given without --untrusted, so nothing would "
+                       "hold the reviewer to it")
+    if getattr(args, "untrusted", False):
+        problems = [f"--untrusted-read {problem}" for named in reads
+                    for problem in untrusted_read_problems(named)]
+        problems += untrusted_argv_problems(cmd, args.cwd or os.getcwd(), reads=reads)
+        if _program_name(cmd[0]) == UNTRUSTED_PROGRAM and args.cwd:
+            # A hook or key helper the command line cannot remove, such as an
+            # organization's, resolves a relative path against this directory.
+            problems.append("--cwd is given; untrusted mode starts Claude in an empty "
+                            "directory of its own and the reviewed tree reaches it only "
+                            "through --untrusted-read and --add-dir")
+        if problems:
+            raise _Refused("untrusted mode refuses this command: " + "; ".join(problems))
+    if getattr(args, "stdin_file", None) and not os.path.isfile(args.stdin_file):
+        raise _Refused(f"--stdin-file {args.stdin_file} is not a file")
+
     # PATH only — never the current directory. On Windows `shutil.which` searches CWD first,
     # mirroring cmd.exe, and this supervisor's whole job is to review a checkout it does not
     # trust: a repository carrying `codex.exe` at its root would be RUN by the tool sent to
@@ -1329,6 +1948,10 @@ def _preflight(args, backend=None):
     # relative PATH entry leaves `Popen` to redo the resolution under whatever directory it
     # runs in. The check and the exec have to name one file, on both platforms.
     cmd[0] = os.path.abspath(exe)
+    if getattr(args, "untrusted", False):
+        problems = untrusted_batch_problems(cmd)
+        if problems:
+            raise _Refused("untrusted mode refuses this command: " + "; ".join(problems))
 
     # The findings directory is essential; a failure here is fatal.
     try:
@@ -1369,6 +1992,7 @@ class _Interrupts:
     def __init__(self):
         self.proc = None             # the child, once there is one worth terminating
         self.owned = []              # every path THIS run created, and the only ones it removes
+        self.scratch = None          # the empty directory an untrusted Claude starts in
         self.payload = None          # the decided status, once its print is imminent
         self.reported = False        # the line is out; a handler must add nothing to it
         self.claiming = False        # mid-claim: record a signal, do not act on it
@@ -1506,6 +2130,8 @@ class _Interrupts:
                 os.unlink(path)
             except OSError:
                 pass
+        if self.scratch is not None:
+            shutil.rmtree(self.scratch, ignore_errors=True)
         print(json.dumps({
             "status": "error",
             "reason": f"supervisor interrupted by {name}",
@@ -2112,19 +2738,53 @@ def run(args):
         # this one line.
         return _emit("error", reason=str(refusal))
 
+    # An untrusted Claude starts in an empty directory made for it, never the reviewed
+    # tree: the hooks and key helpers of managed settings still run, and a relative path in
+    # one then names nothing. Removed when the session is over.
+    launch_dir = None
+    try:
+        if getattr(args, "untrusted", False) and _program_name(cmd[0]) == UNTRUSTED_PROGRAM:
+            try:
+                launch_dir = tempfile.mkdtemp(prefix="review-runner-")
+            except OSError as exc:
+                return _emit("error", reason=f"could not make an empty directory to start "
+                                             f"Claude in: {exc}")
+            started = os.path.realpath(launch_dir)
+            if any(_same_or_inside(started, os.path.realpath(named))
+                   for named in args.untrusted_read or ()):
+                return _emit("error", reason=f"the temporary directory {launch_dir} lies "
+                                             f"inside a directory under review; point "
+                                             f"TMPDIR (TEMP on Windows) somewhere else")
+        return _supervise(args, cmd, child_env, verdict_unavailable, launch_dir)
+    finally:
+        if launch_dir is not None:
+            shutil.rmtree(launch_dir, ignore_errors=True)
+
+
+def _supervise(args, cmd, child_env, verdict_unavailable, launch_dir):
+    """Launch the checked ``cmd`` and supervise it to its status line. ``launch_dir``, when
+    set, is the working directory instead of ``--cwd``."""
     popen_kw = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     stdin=subprocess.DEVNULL,  # a reviewer that probes stdin gets EOF, never hangs
-                    bufsize=0, cwd=args.cwd or None)
+                    bufsize=0, cwd=launch_dir or args.cwd or None)
     # Passed only when something is set, so a run with no backend and no environment flag
     # launches exactly as before: the child inherits this process's environment.
     if child_env is not None:
         popen_kw["env"] = child_env
+    if getattr(args, "untrusted", False):
+        # An npm `.cmd` shim such as `claude.cmd` starts a bare `node`, and cmd.exe looks for
+        # it in the working directory before PATH. A confined Codex works in the reviewed tree,
+        # where a planted `node` could sit, so every untrusted child gets this variable, which
+        # stops that search.
+        popen_kw["env"] = {**(child_env if child_env is not None else os.environ),
+                           "NoDefaultCurrentDirectoryInExePath": "1"}
     if os.name == "posix":
         popen_kw["start_new_session"] = True  # own process group, for a clean group kill
     # Armed BEFORE anything is claimed, which is earlier than the child needs and exactly
     # where the outputs need it: the claim below creates files, and a signal landing between
     # creating one and recording it left it on disk to refuse the retry.
     guard = _Interrupts()
+    guard.scratch = launch_dir
     guard.arm()
 
     # Claimed HERE, after every other refusal and immediately before the child can write.
@@ -2184,7 +2844,14 @@ def run(args):
     # lines after the spawn do what it would have done.
     guard.spawning = True
     try:
-        proc = subprocess.Popen(cmd, **popen_kw)
+        # A file, read to its end and then EOF, never hangs a reviewer that reads stdin. It
+        # carries a task to a session that may read only one directory, which the file is
+        # outside.
+        if getattr(args, "stdin_file", None):
+            with open(args.stdin_file, "rb") as handle:
+                proc = subprocess.Popen(cmd, **{**popen_kw, "stdin": handle})
+        else:
+            proc = subprocess.Popen(cmd, **popen_kw)
     except (FileNotFoundError, OSError, ValueError) as exc:
         # ValueError as well: a NUL byte anywhere in the argv raises it rather than OSError,
         # and escaping here skipped the release of the claimed files and reported a crash
@@ -2328,6 +2995,8 @@ def main(argv=None):
     head = argv[:argv.index("--")] if "--" in argv else argv
     if any(a == "--resolve-backend" or a.startswith("--resolve-backend=") for a in head):
         return _resolve_backend_command(head)
+    if head[:1] == ["--check-untrusted"]:
+        return _check_untrusted_command(argv)
     ap = argparse.ArgumentParser(
         description="Supervise one cross-model review.",
         epilog="Alone, --resolve-backend NAME prints the named backend's fields as "
@@ -2397,6 +3066,25 @@ def main(argv=None):
                     help="repeatable: give the agent the value of this process's PARENT "
                          "variable under the name CHILD. Refused before launch when PARENT "
                          "is unset or empty")
+    ap.add_argument("--untrusted", action="store_true",
+                    help="refuse, before launch, any reviewer that is not claude started "
+                         "with --tools Read,Grep,Glob, --strict-mcp-config, --mcp-config "
+                         "naming the empty server list, --setting-sources= naming no "
+                         "source, --settings naming {\"disableAllHooks\":true}, an "
+                         "--add-dir for each --untrusted-read directory and no other, no "
+                         "--cwd, and the prompt as the one argument after --, which this "
+                         "supervisor starts in an empty directory of its own; or a codex "
+                         "exec confined "
+                         "by a permission profile to reading --cwd, with no network, no "
+                         "user config or rules and every outward feature off. For code "
+                         "nobody should run")
+    ap.add_argument("--untrusted-read", action="append", metavar="DIR",
+                    help="only with --untrusted, repeatable: a directory a Claude reviewer "
+                         "may read, granted with --add-dir. Absolute, with no `..`, and "
+                         "neither a root nor the home directory nor above it")
+    ap.add_argument("--stdin-file",
+                    help="give the reviewer this file on stdin instead of an empty one: "
+                         "the way to hand a task to a session that cannot read the file")
     ap.add_argument("cmd", nargs=argparse.REMAINDER, help="-- <reviewer argv ...>")
     try:
         args = ap.parse_args(argv)

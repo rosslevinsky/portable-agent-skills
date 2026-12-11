@@ -41,3 +41,88 @@ truncated review there.
 a runtime that reports how its turn ended, or a structured result the reviewer fills in only
 when it is done. Then "complete, then failed" stops being a guess, and the supervisor can keep
 a finished review instead of preserving it under a name that warns you about it.
+
+## Untrusted mode is enforced by the supervisor, not by the skill text
+
+**Proposed.** `--untrusted` is a property of the launch line, so state the line in
+`SKILL.md` and leave `review_runner.py` alone, so that the supervisor does not have to know
+any one product's flags.
+
+**Declined.** A launch line in prose is followed by a model, and the failure it prevents is
+silent: a reviewer started with one flag missing reads the diff exactly as well, and runs
+the tree's hooks or keeps a connector that can reach a database. The supervisor is the one
+place every skill's launch passes through, so `--untrusted` there refuses, before launch,
+any argv that is not Claude with the three read tools, the empty server list, no
+settings file, every hook off and the prompt after `--`, or the confined Codex below. A
+skill that gets the line wrong gets a refusal, not a weaker review. The check names
+products because each guarantee belongs to one product's own controls.
+
+**What would change it.** A CLI whose read-only shape cannot be told from its argv. The
+supervisor could not judge it, so it would not be admitted.
+
+## Untrusted mode admits a confined Codex as the different-model reviewer
+
+**Proposed.** Keep the untrusted reviewer Claude alone, so the check names one product's
+shape and nothing else.
+
+**Declined.** A Claude author reviewed by Claude is same-model, which is the
+rung this skill exists to avoid. Codex has no tool list that reads without a shell, but a
+permission profile holds that shell to reading one directory, with no write and no
+network, and the operating system enforces it. So `--untrusted` admits a second shape:
+`codex exec` with the user's config and rules ignored, approvals never, a profile granting
+`:minimal` and one absolute directory read, network and web search off, and each feature
+that reaches past the sandbox switched off by name. The directory must be `--cwd`. It
+refuses `--sandbox`, `-s` and `sandbox_mode`, each of which replaces the profile with the
+older sandbox that reads the home directory, and `--trust`, which loads the tree's own
+config and its MCP servers, which start outside the sandbox. The diff reaches the
+reviewer through `--stdin-file`, since it sits outside the one directory the reviewer may
+read. Where the confinement cannot start, Codex refuses the session, and the skill uses
+the read-only Claude and reports same-model.
+
+**What would change it.** A Codex release that drops permission profiles or adds a way
+out the switches do not close. Either is a change to the allow-list, not to the skill.
+
+## An untrusted Claude loads no settings file and starts in an empty directory
+
+**Proposed.** Load the user's own settings (`--setting-sources user`) and turn their hooks
+off with `{"disableAllHooks":true}`. They are the operator's settings, and the switch
+stops every hook in them.
+
+**Declined.** Three things in user settings act without a hook. `apiKeyHelper` runs a
+shell command to sign in, and a relative path in it resolves in the working directory.
+`permissions.additionalDirectories` and Read allow rules let the session read outside the
+tree. Under `user`, a helper such as `sh ./scripts/token.sh` runs the tree's script, and
+the session can read and print a file from a granted directory. With `--setting-sources=`
+the session still signs in, runs neither the helper nor a user SessionStart hook, and reads
+the tree and nothing else. So the supervisor requires no source, spelled `--setting-sources=`
+or `--setting-sources ""`. The skills show the first, because an empty argument does not
+survive Windows PowerShell 5.1 or a `.cmd` shim. A provider set only in the user's
+settings `env` is not loaded either; put it in the environment or a backend.
+
+Managed settings cannot be dropped from the command line, and `disableAllHooks` given
+there does not turn off a managed hook or the hooks of a force-enabled managed plugin. A
+managed hook or helper with an absolute path runs the organization's own program, not the
+reviewed code. One with a relative path resolves in the working directory, so the
+supervisor starts Claude in an empty directory it makes and removes afterward, and
+refuses `--cwd` for Claude. A relative path resolved from that empty directory names no
+file, so a managed hook or helper given one runs nothing from the tree. A read grant in
+managed settings still applies. It is the organization's own policy, and the supervisor
+does not try to detect it: managed settings also arrive from the organization's server and
+from device-management profiles, which no file check sees, and a check of some sources
+would claim a boundary it cannot keep.
+
+The tree reaches the session only through `--add-dir`, and that is an allow-list. Each
+grant must be a directory the caller named with `--untrusted-read`, or one inside it:
+absolute, with no parent-directory step, and neither a root, the home directory nor a
+directory above it. On Windows the path names its drive, since `\review` names a
+directory on whatever drive Claude starts on. Whether one directory is inside another is
+decided by file identity, not by name, because a volume's case rules are its own. Each
+named directory must be granted. A symbolic link in the tree that points outside the
+granted directories does not widen them: Claude refuses a read through such a link.
+
+The hook switch is compared type for type. Claude takes only a boolean and drops a
+setting of any other type, so `{"disableAllHooks":1}` turns nothing off, though Python's
+`1 == True` would pass it.
+
+**What would change it.** A Claude flag that also drops managed hooks and helpers. Then the
+empty directory would guard nothing and could go.

@@ -25,11 +25,6 @@ Checks:
   path climbing out of skills/<name>/, since the installer ships skill directories only
 - each skill's frontmatter `name:` equals its directory basename, since every other rule
   derives names from paths alone
-- routing inside a superseded `plan-*-v1` skill runs both ways: intra-suite references
-  (siblings AND self) are `-v1`-qualified, while the forward redirect in the `Format: v2`
-  refusal guard stays unqualified
-- a `-v1` skill's description opens with its choose-me condition and never shares that
-  opening sentence with its unqualified counterpart
 
 Usage:
     python3 scripts/validate_cross_runtime.py [skills/]
@@ -231,9 +226,11 @@ SIBLING_SKILL_PATH_RE = re.compile(r"\bskills[\\/][A-Za-z0-9_.-]+[\\/][^\s`'\"<>
 # which is what keeps `plans/<slug>/plan.md` from reading as a reference to `/plan`.
 SLASH_COMMAND_RE = re.compile(r"`/([a-z][a-z0-9-]*)`")
 # Backtick-slash tokens that are not this pack's skills. Enumerated rather than pattern-
-# matched, and short by measurement: these are the only three in the shipped tree.
+# matched, and short by measurement: these are the only five in the shipped tree.
 NON_SKILL_SLASH_COMMANDS = frozenset({
     "clear",   # built into Claude Code and Codex alike; handoff's line is pasted after it
+    "compact", # Claude Code's own command; boss's checks run it to test the role file
+    "exit",    # Claude Code's own command; boss sends it to close a tab
     "review",  # Codex's own native command, named by diff-review as the rung-2 alternative
     "tmp",     # a filesystem path that happens to be written in backticks
 })
@@ -287,7 +284,7 @@ PORTABILITY_SECTION_CHECKS: dict[str, tuple[str, ...]] = {
     "Shell Assumptions": (),
     "Genericity": ("check_private_paths", "check_hardcoded_attribution"),
     "Portability Classifications": ("check_classification",),
-    "v2 Planning-Workflow": ("check_v1_suite_routing",),
+    "v2 Planning-Workflow": (),
     "Verifying a skill pack": (),
 }
 
@@ -354,6 +351,7 @@ INDENTED_CODE_COLUMNS = 4
 # own Degraded skills are covered without appearing here — what the list buys is that
 # deleting a declaration from one of OURS is an error, not a silent exemption.
 CLASSIFICATION_REQUIRED_SKILLS = {
+    "boss",
     "demo-video",
     "diff-review",
     "plan-duel",
@@ -395,37 +393,6 @@ PROGRESS_DECL_POSTURES = ("observable", "bounded")
 PROGRESS_DECL_RE = re.compile(
     r"(?:" + "|".join(PROGRESS_DECL_POSTURES) + r")\b", re.IGNORECASE)
 
-# The superseded planning suite. A skill's directory name IS its installed name on
-# both runtimes, so the generation is carried by a `-v1` suffix rather than a
-# namespace: Codex reads a flat ~/.agents/skills, and `v1:plan-init` is not a legal
-# Windows directory name.
-V1_SUFFIX = "-v1"
-V1_SUITE_BASES = ("plan-init", "plan-phase", "plan-run")
-V1_SUITE_SKILLS = frozenset(f"{base}{V1_SUFFIX}" for base in V1_SUITE_BASES)
-# `plan-init-v1` must not read as an unqualified `plan-init`; `plan-runner` must not read
-# as `plan-run`; `xplan-run` is a different token. The trailing class guard rejects a
-# longer word while allowing the `-` that starts a suffix, and the leading one rejects a
-# longer word to the left — placed so it applies to the `/` in `/plan-run` and to `plan`
-# in `skills/plan-run/`, both of which must still match.
-_V1_UNQUALIFIED_REF_RE = re.compile(
-    r"(?<![A-Za-z0-9_])/?plan-(?:init|phase|run)(?!-v1\b)(?![A-Za-z0-9])"
-)
-# A forward redirect must name the canonical suite EXACTLY — any suffix is wrong, not
-# just `-v1`. Any suffix at all is the case that matters: a redirect carrying one names
-# a directory that does not exist, and a rule banning only `-v1` would wave it through.
-_V1_SUFFIXED_REF_RE = re.compile(
-    r"(?<![A-Za-z0-9_])/?plan-(?:init|phase|run)-[A-Za-z0-9][\w-]*"
-)
-# The v1 skills refuse a v2 plan and point forward at the canonical suite. That guard
-# is the one place inside a v1 body where an UNQUALIFIED name is correct, and it is
-# identified by the marker it tests for.
-V2_FORMAT_MARKER = "Format: v2"
-# The generation as a whole token, so none of "v10", "env1", "v1alpha" or "v1_beta"
-# reads as "v1".
-_V1_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])v1(?![A-Za-z0-9_])", re.IGNORECASE)
-# A description's opening sentence ends at the first terminator followed by
-# whitespace or end of text.
-_SENTENCE_BREAK_RE = re.compile(r"(?<=[.!?])(?:\s|$)")
 
 
 BUILD_RESIDUE_DIRS = frozenset({"__pycache__", ".git", ".pytest_cache"})
@@ -1067,19 +1034,6 @@ def _unquote_scalar(value: str) -> str:
     return value
 
 
-def _opening_sentence(text: str) -> str:
-    """Return ``text``'s first sentence, terminator included, whitespace collapsed.
-
-    "First sentence" means everything up to and including the first ``.``, ``!`` or
-    ``?`` that is followed by whitespace or the end of the text; a text with no such
-    terminator is its own opening sentence. Stated here rather than left implicit so
-    the description rules below are reproducible by hand.
-    """
-    flat = " ".join(text.split())
-    match = _SENTENCE_BREAK_RE.search(flat)
-    return flat[: match.start()].strip() if match else flat
-
-
 # A line that must contain a private-looking string because its job is to — a pattern
 # definition, or test data proving the check fires. Marked per LINE rather than per file:
 # exempting a whole file is how coverage shrinks silently, and `grep -rn "hygiene-exempt"`
@@ -1390,114 +1344,6 @@ def check_independence_ladder(filepath: Path) -> list[str]:
     return errors
 
 
-def check_v1_suite_routing(filepath: Path, in_v1_suite: bool = False) -> list[str]:
-    """Check both directions of suite routing inside a v1 planning-skill body.
-
-    Two opposite requirements share one file, which is why a blanket rewrite in either
-    direction is wrong:
-
-    * an **intra-suite** reference — to a sibling *or to the skill itself* — must be
-      ``-v1``-qualified, because the unqualified names belong to the v2 suite; while
-    * a **forward redirect** to that v2 suite must be **unqualified**, because canonical now
-      means v2. These live in the ``Format: v2`` refusal guards.
-
-    The two are told apart by paragraph: a block mentioning ``Format: v2`` in prose is a
-    forward-redirect context, every other block is intra-suite. Paragraphs break on blank
-    lines **and on fenced-code boundaries**, and the marker only counts outside a fence.
-    Fenced lines are still scanned, since a template block emits real routing text.
-    Frontmatter is excluded — a suite-wide rename rewrites ``description`` wholesale.
-
-    **Granularity is the paragraph, deliberately — and this is the rule's known limit.** A
-    forward redirect and a stale intra-suite reference are textually identical, so a redirect
-    paragraph reads EVERY bare name in it as a redirect. Splitting on more than one suite
-    member is not an option: `plan-run-v1` says "run `/plan-run` instead (with
-    `/plan-phase` for the work breakdown …)", which names two and is correct.
-
-    ``in_v1_suite`` mirrors ``check_self_contained_skill_refs``'s ``depth``: the caller
-    decides, so a flat ``.md`` fixture can exercise the rule, and it defaults to the non-v1
-    path.
-    """
-    if not in_v1_suite:
-        return []
-    try:
-        content = _read_text_lossy(filepath)
-    except FileNotFoundError:
-        return [f"  File not found: {filepath}"]
-
-    lines = content.splitlines()
-    body_start = 0
-    if lines and lines[0].strip() == "---":
-        # Only a column-0 `---` closes the header, matching _parse_frontmatter: an
-        # indented one inside a block scalar is content. An unterminated header means
-        # there is no frontmatter, so the whole file is body.
-        for index in range(1, len(lines)):
-            if lines[index] == "---":
-                body_start = index + 1
-                break
-
-    # Same single fence model as the rest of the module: a delimiter inside an HTML comment
-    # must not open a fence, or a commented-out example suppresses the redirect context
-    # around a live reference and this rule false-positives.
-    #
-    # Scan the BODY only. Handing the whole file to the comment scanner put frontmatter back
-    # in, so a stray `<!--` inside a YAML folded scalar blanked the entire body and the rule
-    # silently found nothing. Line numbering is preserved by padding.
-    body_lines, body_fenced = _strip_html_comments(lines[body_start:])
-    lines = lines[:body_start] + body_lines
-    fenced = [False] * body_start + body_fenced
-    errors: list[str] = []
-
-    def check_paragraph(block: list[tuple[int, str]], in_fence: bool) -> None:
-        if not block:
-            return
-        # The marker only establishes a redirect context from live prose: inside a
-        # fence or a blockquoted example it is being quoted, not applied. (The shared
-        # fence scanner does not see a fence opened inside a blockquote, so the
-        # blockquote test is what covers that shape.)
-        is_redirect = not in_fence and any(
-            V2_FORMAT_MARKER in text and not text.lstrip().startswith(">")
-            for _, text in block
-        )
-        for lineno, text in block:
-            if is_redirect:
-                for match in _V1_SUFFIXED_REF_RE.finditer(text):
-                    errors.append(
-                        f"  {filepath}:{lineno}: qualified forward redirect "
-                        f"'{match.group(0)}' inside a '{V2_FORMAT_MARKER}' guard; the "
-                        f"canonical suite is v2, so the redirect must name it by its "
-                        f"bare name, with no suffix. If this reference is instead an "
-                        f"intra-suite one that belongs in the v1 suite, split it out of "
-                        f"the guard paragraph — the two cannot be told apart within one"
-                    )
-            else:
-                for match in _V1_UNQUALIFIED_REF_RE.finditer(text):
-                    errors.append(
-                        f"  {filepath}:{lineno}: unqualified intra-suite reference "
-                        f"'{match.group(0)}' in a v1 skill body; references to the v1 "
-                        f"suite — including a skill's references to itself — must be "
-                        f"'{V1_SUFFIX}'-qualified"
-                    )
-
-    paragraph: list[tuple[int, str]] = []
-    paragraph_fenced = False
-    for index in range(body_start, len(lines)):
-        text = lines[index]
-        lineno = index + 1
-        if not text.strip():
-            check_paragraph(paragraph, paragraph_fenced)
-            paragraph = []
-            continue
-        if paragraph and fenced[index] != paragraph_fenced:
-            check_paragraph(paragraph, paragraph_fenced)
-            paragraph = []
-        if not paragraph:
-            paragraph_fenced = fenced[index]
-        paragraph.append((lineno, text))
-    check_paragraph(paragraph, paragraph_fenced)
-
-    return errors
-
-
 def check_codex_skill_paths(filepath: Path) -> list[str]:
     """Check for a ~/.codex/skills install path in favor of the documented
     $HOME/.agents/skills."""
@@ -1536,6 +1382,9 @@ _SANDBOX_MODES = "read-only|workspace-write|danger-full-access"
 _SANDBOX_FLAG_RE = re.compile(
     rf'(?:^|[\s"\[])(?:-s|--sandbox)(?:[\s"=,\]]+)(?:{_SANDBOX_MODES})\b'
     rf'|{re.escape(_BYPASS_FLAG)}'
+    # A permission profile states the permission as well, and in place of a mode: either
+    # flag above replaces the profile.
+    r'|(?:-c|--config)["\'\s,=\]]+["\']?default_permissions\s*=\s*["\']?[\w-]+'
 )
 # Must be BOUND to its config flag: the bare text `approval_policy=never` can appear
 # inside the prompt string, which pins nothing.
@@ -2020,7 +1869,7 @@ def check_skill_budgets(skills_dir: Path, budgets_path: Path) -> list[str]:
     `tests/test_skill_budgets.py` holds every recorded number EQUAL to its measured count.
     Coverage is asserted in both directions — a skill with no budget, and a budget with no
     skill — because a ratchet that silently skips a file is indistinguishable from one that
-    passes it. The v1 suite is excluded and may hold no budget.
+    passes it.
     """
     errors: list[str] = []
     try:
@@ -2040,17 +1889,12 @@ def check_skill_budgets(skills_dir: Path, budgets_path: Path) -> list[str]:
 
     on_disk = {p.parent.name for p in iter_skill_roots(skills_dir)}
     for name in sorted(recorded):
-        if name in V1_SUITE_SKILLS:
-            errors.append(
-                f"  {budgets_path}: '{name}' is in the superseded v1 suite and must not "
-                f"carry a budget — the ratchet does not apply to it"
-            )
-        elif name not in on_disk:
+        if name not in on_disk:
             errors.append(
                 f"  {budgets_path}: '{name}' has a recorded budget but no skill on disk; "
                 f"remove the stale entry"
             )
-    for name in sorted(on_disk - V1_SUITE_SKILLS):
+    for name in sorted(on_disk):
         if name not in recorded:
             errors.append(
                 f"  {budgets_path}: '{name}' has no recorded budget; add one recording "
@@ -2295,50 +2139,6 @@ def check_skill_name_frontmatter(skills_dir: Path) -> list[str]:
             errors.append(
                 f"  {skill_md}: frontmatter name '{declared}' does not match directory "
                 f"basename '{expected}' (the directory name is the installed name)"
-            )
-    return errors
-
-
-def check_v1_description_disjointness(skills_dir: Path) -> list[str]:
-    """Check each ``-v1`` skill's description can be told apart from its counterpart.
-
-    A superseded skill ships alongside the canonical one, so both descriptions are in front
-    of the dispatcher at once. Two requirements, both on the description's OPENING SENTENCE
-    (see ``_opening_sentence`` for the exact definition):
-
-    1. it must state the **choose-me condition**, which for a superseded skill means naming
-       its generation (``v1``); and
-    2. it must not be the counterpart's opening sentence, since two skills whose descriptions
-       open identically are indistinguishable at dispatch time.
-
-    A ``-v1`` skill with no unqualified counterpart is still held to (1).
-    """
-    errors = []
-    for skill_md in iter_skill_roots(skills_dir, V1_SUFFIX):
-        v1_name = skill_md.parent.name
-        opening = _opening_sentence(_parse_frontmatter(skill_md).get("description", ""))
-        # As a whole token: "Use v10 plans." names a different generation, and
-        # "env1 compatibility" names none at all.
-        if not _V1_TOKEN_RE.search(opening):
-            errors.append(
-                f"  {skill_md}: description does not state its choose-me condition — "
-                f"the opening sentence must name the generation it serves "
-                f"('{V1_SUFFIX.lstrip('-')}'), but opens with: {opening!r}"
-            )
-
-        counterpart = skills_dir / v1_name[: -len(V1_SUFFIX)] / "SKILL.md"
-        # A counterpart whose name cannot be resolved is not a counterpart that is absent,
-        # and skipping on it turns the disjointness rule off for the one pair at issue.
-        if not _present(counterpart):
-            continue
-        counterpart_opening = _opening_sentence(
-            _parse_frontmatter(counterpart).get("description", "")
-        )
-        if opening.lower() == counterpart_opening.lower():
-            errors.append(
-                f"  {skill_md}: description shares its opening sentence with "
-                f"'{counterpart.parent.name}' ({opening!r}); the two are dispatched "
-                f"against each other, so their openings must be disjoint"
             )
     return errors
 
@@ -2759,13 +2559,6 @@ def validate_skills(skills_dir: Path, repo_root: Path) -> list[str]:
                     filepath, skills_dir / artifact.split("/")[0]
                 )
             )
-            # Suite routing inside the superseded planning skills. Every other file
-            # is inert here — the flag, not the file, is what turns the rule on.
-            all_errors.extend(
-                check_v1_suite_routing(
-                    filepath, in_v1_suite=artifact.split("/")[0] in V1_SUITE_SKILLS
-                )
-            )
             all_errors.extend(check_codex_skill_paths(filepath))
             all_errors.extend(check_spawn_permissions(filepath))
             all_errors.extend(check_independence_ladder(filepath))
@@ -2791,9 +2584,6 @@ def validate_skills(skills_dir: Path, repo_root: Path) -> list[str]:
 
     # A skill's directory name is its installed name; the declared name must agree
     all_errors.extend(check_skill_name_frontmatter(skills_dir))
-
-    # A superseded '-v1' skill must be dispatch-distinguishable from its counterpart
-    all_errors.extend(check_v1_description_disjointness(skills_dir))
 
     # Check plan-duel companion files
     all_errors.extend(check_companion_files(skills_dir))
@@ -3143,10 +2933,11 @@ def run_test_fixtures(fixtures_dir: Path) -> list[str]:
     f = fixtures_dir / "test_validate_spawn_permission.md"
     if f.exists():
         result = check_spawn_permissions(f)
-        if len(result) != 3:
+        if len(result) != 4:
             errors.append(
-                f"  FIXTURE FAIL: test_validate_spawn_permission.md should produce 3 errors "
-                f"(shell + JSON missing sandbox, plus sandbox without approval pin) but got "
+                f"  FIXTURE FAIL: test_validate_spawn_permission.md should produce 4 errors "
+                f"(shell + JSON missing sandbox, plus a sandbox and a permission profile "
+                f"without an approval pin) but got "
                 f"{len(result)}: {result}"
             )
     else:
@@ -3731,108 +3522,6 @@ def run_test_fixtures(fixtures_dir: Path) -> list[str]:
                 "  FIXTURE FAIL: a skill with no dispatch language should NOT be flagged as a dispatcher"
             )
 
-    # Test: v1 routing, direction 1 — an UNQUALIFIED intra-suite reference in a v1
-    # body is rejected, and a self-reference counts (the shape at plan-init's "the
-    # user's argument (everything after `/plan-init`)"). Asserted on the exact
-    # diagnostic, so this cannot pass for the same reason as the redirect fixture
-    # below — the two edge cases must be independently proven.
-    f = fixtures_dir / "test_validate_v1_routing_unqualified_self.md"
-    if f.exists():
-        result = "\n".join(check_v1_suite_routing(f, in_v1_suite=True))
-        if "unqualified intra-suite reference" not in result or "plan-init" not in result:
-            errors.append(
-                "  FIXTURE FAIL: test_validate_v1_routing_unqualified_self.md should be "
-                f"rejected for an unqualified self-reference, but got: {result!r}"
-            )
-        if check_v1_suite_routing(f, in_v1_suite=False):
-            errors.append(
-                "  FIXTURE FAIL: the v1-routing rule must be inert when in_v1_suite=False"
-            )
-    else:
-        errors.append(f"  Fixture not found: {f}")
-
-    # Test: v1 routing, direction 2 — a '-v1'-QUALIFIED forward redirect inside the
-    # `Format: v2` refusal guard is rejected. This is the opposite direction of the
-    # rule above: canonical now means v2, so the guard must point at the bare name.
-    f = fixtures_dir / "test_validate_v1_routing_qualified_redirect.md"
-    if f.exists():
-        result = "\n".join(check_v1_suite_routing(f, in_v1_suite=True))
-        if "qualified forward redirect" not in result or "plan-phase-v1" not in result:
-            errors.append(
-                "  FIXTURE FAIL: test_validate_v1_routing_qualified_redirect.md should be "
-                f"rejected for a '-v1'-qualified forward redirect, but got: {result!r}"
-            )
-    else:
-        errors.append(f"  Fixture not found: {f}")
-
-    # Test: the redirect rule bans EVERY suffix, not just '-v1'. A guard still pointing at a
-    # suffixed name names a directory that does not exist, so it must be rejected too. Also
-    # confirms a fenced block butted against a guard does NOT inherit its redirect context:
-    # the '-v1' reference inside the fence is correct and must survive.
-    with tempfile.TemporaryDirectory() as tmpdir:
-        # The suffixed name is ASSEMBLED, not spelled out. A tree-wide grep for a
-        # leftover suffixed reference is how a rename gets audited, and this
-        # fixture's entire job is to contain one — written contiguously, the linter's
-        # own test data would be that grep's only hit.
-        stale_name = "plan-run-" + "next"
-        stale = Path(tmpdir) / "stale_redirect.md"
-        stale.write_text(
-            "# Execute Plan (v1)\n\n"
-            f"If `plan.md` carries a `Format: v2` marker, stop: run `/{stale_name}`.\n"
-            "```\n"
-            "Next step: run `/plan-phase-v1 <path>`.\n"
-            "```\n"
-        , encoding="utf-8")
-        result = "\n".join(check_v1_suite_routing(stale, in_v1_suite=True))
-        if f"/{stale_name}" not in result:
-            errors.append(
-                "  FIXTURE FAIL: a forward redirect still carrying a stale "
-                f"suffix should be rejected, but got: {result!r}"
-            )
-        if "plan-phase-v1" in result:
-            errors.append(
-                "  FIXTURE FAIL: a fenced block adjacent to a guard must not inherit "
-                f"the redirect context — its '-v1' reference is correct: {result!r}"
-            )
-
-    # Test: token boundaries on both sides. A longer identifier that merely CONTAINS a
-    # suite name is a different token and must not be diagnosed; a quoted marker (in a
-    # blockquoted example) must not establish a redirect context for live prose.
-    with tempfile.TemporaryDirectory() as tmpdir:
-        # Assembled for the same reason as the fixture above.
-        longer_name = "xplan-run-" + "next"
-        edges = Path(tmpdir) / "edges.md"
-        edges.write_text(
-            "# Notes\n\n"
-            f"The `/{longer_name}` helper and the plan-runner daemon are unrelated.\n\n"
-            "> An example guard: `Format: v2` sends you to `/plan-run`.\n\n"
-            "Then hand off to `/plan-phase` as usual.\n"
-        , encoding="utf-8")
-        result = "\n".join(check_v1_suite_routing(edges, in_v1_suite=True))
-        if longer_name in result or "plan-runner" in result:
-            errors.append(
-                "  FIXTURE FAIL: a longer identifier containing a suite name is a "
-                f"different token and must not be diagnosed: {result!r}"
-            )
-        if "/plan-phase" not in result:
-            errors.append(
-                "  FIXTURE FAIL: a blockquoted example mentioning the marker must not "
-                f"turn live prose after it into a redirect context: {result!r}"
-            )
-
-    # Test: both directions correct in one file — '-v1'-qualified intra-suite
-    # references AND an unqualified forward redirect — must pass.
-    f = fixtures_dir / "test_validate_v1_routing_clean.md"
-    if f.exists():
-        result = check_v1_suite_routing(f, in_v1_suite=True)
-        if result:
-            errors.append(
-                "  FIXTURE FAIL: test_validate_v1_routing_clean.md should have passed "
-                f"but was rejected: {result}"
-            )
-    else:
-        errors.append(f"  Fixture not found: {f}")
-
     # Test: frontmatter `name:` must equal the directory basename. A `git mv` that
     # renames the directory and leaves `name:` behind is invisible to every other
     # rule, because skill names are derived from paths alone.
@@ -3872,80 +3561,9 @@ def run_test_fixtures(fixtures_dir: Path) -> list[str]:
                 f"should pass, but got: {result!r}"
             )
 
-    # Test: '-v1' description disjointness. Two independent failures, exercised
-    # separately so neither can mask the other, plus a clean pair.
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp_skills = Path(tmpdir)
-
-        def _write_skill(name: str, description: str) -> None:
-            (tmp_skills / name).mkdir(exist_ok=True)
-            (tmp_skills / name / "SKILL.md").write_text(
-                f"---\nname: {name}\ndescription: >\n  {description}\n---\n\n# X\n"
-            , encoding="utf-8")
-
-        # (a) shared opening sentence — the opening states v1, so only the
-        # disjointness half may fire.
-        _write_skill("alpha", "Run a v1 or v2 plan to completion. Canonical suite.")
-        _write_skill("alpha-v1", "Run a v1 or v2 plan to completion. Superseded suite.")
-        result = "\n".join(check_v1_description_disjointness(tmp_skills))
-        if "shares its opening sentence" not in result:
-            errors.append(
-                "  FIXTURE FAIL: a '-v1' description sharing its opening sentence with "
-                f"its counterpart should be rejected, but got: {result!r}"
-            )
-        if "choose-me condition" in result:
-            errors.append(
-                "  FIXTURE FAIL: the shared-opening case states 'v1' in its opening "
-                f"sentence, so the choose-me half must not fire: {result!r}"
-            )
-
-        # (b) opening sentence states no choose-me condition — the openings differ,
-        # so only the choose-me half may fire.
-        _write_skill("beta", "Create a structured plan document. Canonical suite.")
-        _write_skill("beta-v1", "Break a plan into ordered phases. Superseded suite.")
-        result = "\n".join(
-            e for e in check_v1_description_disjointness(tmp_skills) if "beta-v1" in e
-        )
-        if "choose-me condition" not in result:
-            errors.append(
-                "  FIXTURE FAIL: a '-v1' description whose opening sentence never names "
-                f"the generation should be rejected, but got: {result!r}"
-            )
-        if "shares its opening sentence" in result:
-            errors.append(
-                "  FIXTURE FAIL: the no-choose-me case has a distinct opening sentence, "
-                f"so the disjointness half must not fire: {result!r}"
-            )
-
-        # (c) clean pair — distinct openings, and the '-v1' one names its generation.
-        _write_skill("gamma", "Create a structured plan document. Canonical suite.")
-        _write_skill("gamma-v1", "Use for a v1 plan with no Format marker. Superseded.")
-        result = [e for e in check_v1_description_disjointness(tmp_skills) if "gamma" in e]
-        if result:
-            errors.append(
-                "  FIXTURE FAIL: a disjoint, generation-naming '-v1' description should "
-                f"pass, but was rejected: {result}"
-            )
-
-        # (d) the generation must appear as a whole token — "v10"/"env1" are not "v1".
-        _write_skill("delta", "Create a structured plan document. Canonical suite.")
-        _write_skill(
-            "delta-v1", "Use for v10, env1, v1alpha and v1_beta plans. Superseded."
-        )
-        result = "\n".join(
-            e for e in check_v1_description_disjointness(tmp_skills) if "delta-v1" in e
-        )
-        if "choose-me condition" not in result:
-            errors.append(
-                "  FIXTURE FAIL: 'v10'/'env1' must not satisfy the generation check, "
-                f"but got: {result!r}"
-            )
-
-    # Test: the three new rules are WIRED INTO validate_skills(), not merely defined.
-    # Without this, deleting any of the three calls leaves every fixture above green
-    # and the live tree green too (the rules are vacuous on a tree with no v1 suite), so
-    # the wiring
-    # would be entirely untested.
+    # Test: the name rule is WIRED INTO validate_skills(), not merely defined. Without
+    # this, deleting the call leaves the live tree green, since every shipped skill's name
+    # already matches its directory.
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_root = Path(tmpdir)
         tmp_skills = tmp_root / "skills"
@@ -3954,27 +3572,10 @@ def run_test_fixtures(fixtures_dir: Path) -> list[str]:
         (tmp_skills / "renamed-skill" / "SKILL.md").write_text(
             "---\nname: old-skill\ndescription: >\n  Does a thing.\n---\n\n# X\n"
         , encoding="utf-8")
-        # Rule B trip (unqualified intra-suite ref) and Rule C trip (opening sentence
-        # names no generation) in one v1-suite skill.
-        (tmp_skills / "plan-init-v1").mkdir(parents=True)
-        (tmp_skills / "plan-init-v1" / "SKILL.md").write_text(
-            "---\nname: plan-init-v1\ndescription: >\n  Break a plan into phases.\n---\n\n"
-            "# Create Plan\n\nThe user's argument (everything after `/plan-init`).\n"
-        , encoding="utf-8")
         wired = "\n".join(validate_skills(tmp_skills, tmp_root))
         if "does not match directory basename" not in wired:
             errors.append(
                 "  FIXTURE FAIL: check_skill_name_frontmatter is not wired into "
-                f"validate_skills(): {wired!r}"
-            )
-        if "unqualified intra-suite reference" not in wired:
-            errors.append(
-                "  FIXTURE FAIL: check_v1_suite_routing is not wired into "
-                f"validate_skills() for a plan-*-v1 skill: {wired!r}"
-            )
-        if "choose-me condition" not in wired:
-            errors.append(
-                "  FIXTURE FAIL: check_v1_description_disjointness is not wired into "
                 f"validate_skills(): {wired!r}"
             )
 
