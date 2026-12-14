@@ -8,6 +8,52 @@ Versions use [Calendar Versioning](https://calver.org/) in the form
 A MICRO bump in the same month indicates a follow-up release; a new month
 starts from `.0` again.
 
+## [2026.12.2] - 2026-12-14
+
+### Added
+
+- **`/boss` has its own start command.** In a new tmux tab, run
+  `python3 ~/.claude/skills/boss/boss.py start`. It refuses outside tmux, or when it finds a
+  boss already running and names that tab. Otherwise it starts Claude Code from your home
+  folder, named `boss`, with the skill's `role.md` loaded as a system prompt and `/boss` as
+  its first prompt. It finds `role.md` beside itself, wherever the skill is installed. The
+  README gives an alias for typing `boss`.
+
+### Changed
+
+- **`/boss` stops in a session that was not started as the boss.** It says what is wrong, and
+  prints the start command or names the tab where the boss already runs. You can tell it
+  plainly to go on anyway.
+  A session that holds the name `boss` without the rules is told to exit, because messages
+  meant for the boss reach it. Before, an ordinary session carried on as the boss with the
+  rules read from `role.md` in the conversation, which the next `/clear` or compaction
+  removed. The README's `/boss` section gives the details, including resuming the boss.
+- **The boss follows `CLAUDE_CONFIG_DIR`.** When it is set, the boss reads sessions and
+  transcripts from that folder and keeps its own files in `boss/` under it. The
+  `BOSS_HOME`, `BOSS_SESSIONS_DIR` and `BOSS_PROJECTS_DIR` settings are gone. If you used the
+  boss with any of these or `CLAUDE_CONFIG_DIR` set: exit the boss; pick the Claude
+  configuration folder whose `sessions/` and `projects/` hold your sessions and transcripts
+  (set `CLAUDE_CONFIG_DIR` to it, or leave it unset for `~/.claude`); move `state.md` from
+  `~/.claude/boss/`, and `decisions.jsonl`, `snapshot.json` and `hangs.json` from your
+  `BOSS_HOME` if you set it or else from `~/.claude/boss/`, into `boss/` in that folder; then
+  start the boss again.
+- **The README's `/boss` section** now opens with how to start it, and says when to run the
+  start command, when to use the skill, and what using the boss looks like day to day.
+
+### Fixed
+
+- **The boss sees npm and native installs of Claude Code on macOS, started as `claude`.**
+  Without process start times, as on macOS, it counted only a process named `claude`. An npm
+  install, which runs as `node` with Claude Code's package, and a native install whose
+  process is named by its version, such as `2.1.346`, looked stopped. Surveys, the hang check
+  and the start check now count both.
+- **The boss reads a role file path containing " - " on macOS,** such as one under
+  `OneDrive - Work`. The path is split into words by `ps`, and the boss used to stop
+  rejoining it at the lone hyphen, so surveys reported a cut-off path.
+- **A long prompt after the role file no longer stops a survey.** Reading the role file's path
+  could join the prompt's words into a name too long for the filesystem, and the error ended
+  the snapshot.
+
 ## [2026.12.1] - 2026-12-11
 
 ### Fixed
@@ -1187,6 +1233,7 @@ release](README.md#installing-a-previous-release) to return to it.
 
 Initial release.
 
+[2026.12.2]: https://github.com/rosslevinsky/portable-agent-skills/releases/tag/v2026.12.2
 [2026.12.1]: https://github.com/rosslevinsky/portable-agent-skills/releases/tag/v2026.12.1
 [2026.12.0]: https://github.com/rosslevinsky/portable-agent-skills/releases/tag/v2026.12.0
 [2026.11.1]: https://github.com/rosslevinsky/portable-agent-skills/releases/tag/v2026.11.1

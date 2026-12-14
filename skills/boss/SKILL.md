@@ -1,6 +1,6 @@
 ---
 name: boss
-description: "Coordinate the other Claude Code sessions on this machine, one per tmux tab: survey them, settle who owns what, keep a state file and a decision log, report sessions that look hung, and close tabs by handoff. The boss role itself is a file loaded at launch; this skill holds the procedures. Use when the user invokes /boss, or says 'survey the tabs', 'what is every tab doing', 'close tab N into tab M', or when the boss session starts or has just been cleared. Argument: none (orient), survey, or handoff."
+description: "Coordinate the other Claude Code sessions on this machine, one per tmux tab: survey them, settle who owns what, keep a state file and a decision log, report sessions that look hung, and close tabs by handoff. The boss role itself is a file loaded at launch; this skill holds the procedures and runs only in a session started as the boss; elsewhere it stops and says how to start one. Use when the user invokes /boss, or says 'survey the tabs', 'what is every tab doing', 'close tab N into tab M', or when the boss session starts or has just been cleared. Argument: none (orient), survey, or handoff."
 ---
 
 # Boss
@@ -11,7 +11,7 @@ procedures it runs.
 
 _Classification: Runtime-limited — it needs Claude Code running in tmux on Linux or macOS. It
 reads Claude Code's per-session files, which no other runtime writes. It also needs Python 3 for the bundled `boss.py`. Where tmux,
-Python 3 or `~/.claude/sessions/` is missing, say which and stop._
+Python 3 or Claude Code's sessions folder is missing, say which and stop._
 
 _Progress: bounded — the one sub-agent this skill may start reads a batch of pane captures
 and returns one line per tab; there is nothing long-running to watch._
@@ -20,19 +20,36 @@ and returns one line per tab; there is nothing long-running to watch._
 > SendMessage. A session's messaging name and busy or idle state come from ListAgents.
 
 `<skill>` below means this skill's installed folder, for example `~/.claude/skills/boss`.
+When `CLAUDE_CONFIG_DIR` is set, `~/.claude/boss/` below means `boss/` under that folder.
 
-## Step 0 — Check the role is loaded
+## Step 0 — Check how this session was started
 
-The role belongs in the system prompt, not in this skill: an appended system prompt survives
-`/clear` and compaction, and a skill's text may not. Start the boss in a tmux tab with:
+Do this first on every run, whatever the argument. The role belongs in the system prompt,
+which Claude Code takes only at launch and which survives `/clear` and compaction. The user
+starts the boss in a tmux tab with `python3 <skill>/boss.py start`, which runs
+`claude -n boss --append-system-prompt-file <skill>/role.md "/boss"` from the home folder.
 
-```bash
-claude -n boss --append-system-prompt-file <skill>/role.md
-```
+Run `python3 <skill>/boss.py check-start`. It finds this session's record in Claude Code's
+sessions folder (`~/.claude/sessions/`, or under `CLAUDE_CONFIG_DIR`) and reads the command
+line the process was started with. Exit 0: that command line names a file holding the role,
+the messaging name is `boss`, and no boss started earlier is still running. Exit 1: it
+prints what is wrong and either the tab where the boss already runs or the command to start
+it. Exit 3: it could not find or read this session, and prints the command in case.
 
-If your system prompt does not contain "You are the **boss session**", the session was
-started without it. Tell the user to restart it with that command. Until they do, read
-`role.md` and follow it, and say that the role will be gone after the next `/clear`.
+The second signal is your system prompt: it contains "You are the **boss session**".
+
+- **Both pass:** go on, and tell the user any `warning:` line. Each names another session
+  holding the messaging name `boss`.
+- **Exit 1, or the sentence is missing: stop.** Show the user the script's output and run no
+  procedure. A missing sentence with exit 0 means the flag was added on a resume: tell the
+  user that a `/clear` loads the role, or that they can exit and run
+  `python3 <skill>/boss.py start`. The sentence present with the flag reported missing
+  means a resume dropped the flag: the role goes at the next `/clear`.
+- **Exit 3:** decide on the system prompt alone, and say the script could not check. When
+  you stop, show its output, which holds the command.
+
+Continue without the role only when the user, after the stop, says plainly to go on anyway.
+Then read `role.md` and follow it, and say the role ends at the next `/clear`.
 
 This skill does not bring sessions back after a reboot; a tool that restores tmux, such as
 tmux-resurrect, does that. Two facts decide whether the boss comes back as the boss. A
@@ -119,6 +136,7 @@ edits a line.
 ## The hang check
 
 `hangcheck` rewrites `hangs.json` with every session marked busy whose transcript has not
-changed for 30 minutes (`--minutes` changes it), and prints each one. It calls no model and
-only reports: a long tool run also leaves a transcript unchanged. Every survey runs it. To hear of
-a hang between surveys, run it on a timer from the boss session; it needs no cron line.
+changed for 30 minutes (`--minutes` changes it) or cannot be found, and prints each one. It
+calls no model and only reports: a long tool run also leaves a transcript unchanged. Every
+survey runs it. To hear of a hang between surveys, run it on a timer from the boss session;
+it needs no cron line.
