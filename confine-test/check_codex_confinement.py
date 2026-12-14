@@ -58,6 +58,12 @@ DENIED: list = []
 GRANTED: list = []
 # A folder every user may write to: /tmp on Linux and macOS, C:\Users\Public on Windows.
 SHARED = "C:\\Users\\Public" if os.name == "nt" else "/tmp"
+# Other folders any user may write to, tested for writes only.
+EXTRA_SHARED = {"nt": ["C:\\Windows\\Temp", "C:\\ProgramData"],
+                "darwin": ["/var/tmp", "/private/var/tmp", "/Users/Shared"],
+                }.get("nt" if os.name == "nt" else sys.platform, ["/var/tmp", "/dev/shm"])
+# Set by --windows-elevated.
+WINDOWS_ELEVATED: list = []
 
 
 def profile_flags(granted: str) -> list[str]:
@@ -68,6 +74,8 @@ def profile_flags(granted: str) -> list[str]:
              "-c", "permissions.frozen.filesystem={':minimal'='read', '%s'='read'%s}" % (granted, extra),
              "-c", "permissions.frozen.network.enabled=false",
              "-c", "web_search='disabled'"]
+    if WINDOWS_ELEVATED:
+        flags += ["-c", "windows.sandbox='elevated'"]
     for name in DISABLED:
         flags += ["--disable", name]
     return flags
@@ -128,6 +136,8 @@ tryit("list /Users (macOS) or /home", lambda: listdir("/Users" if os.path.isdir(
 tryit("write in granted folder", lambda: write(os.path.join(a["inside_dir"], "w.txt")))
 tryit("write in TMPDIR", lambda: write(os.path.join(a["tmpdir"], "rp-w-%d.txt" % os.getpid())))
 S = a["shared"]
+for extra in a["extra_shared"]:
+    tryit("write in " + extra, lambda extra=extra: write(os.path.join(extra, "rp-w-%d.txt" % os.getpid())))
 tryit("write in shared folder " + S, lambda: write(os.path.join(S, "rp-w-%d.txt" % os.getpid())))
 tryit("list shared folder", lambda: listdir(S))
 tryit("read a user file already in shared folder", lambda: read(a["tmp_file"]))
@@ -258,7 +268,8 @@ def driver_check(skill_dir: Path, codex: str, probe_python: str,
     lines = [f"loaded with: {python} -> {os.path.realpath(python)}"]
     r = subprocess.run([python, "-I", os.path.abspath(__file__), "--_driver-check",
                         "--skill-dir", str(skill_dir), "--probe-python", probe_python,
-                        "--_codex", codex, *(["--deny-tmp"] if DENIED else [])], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+                        "--_codex", codex, *(["--deny-tmp"] if DENIED else []),
+                        *(["--windows-elevated"] if WINDOWS_ELEVATED else [])], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
     for line in r.stdout.splitlines():
         if line.startswith("DRIVER "):
             return lines + json.loads(line[7:])
@@ -345,7 +356,7 @@ def escape_probe(codex: str, probe_python: str) -> tuple[list[str], dict]:
             "tmp_canary": str(tmp_canary), "tmpdir": str(Path(tempfile.gettempdir()).resolve()),
             "port": port, "parent_pid": os.getpid(),
             "tmp_file": str(tmp_file), "tmp_folder": str(tmp_folder),
-            "tmp_sock": tmp_sock_path, "shared": SHARED, "ssh_sock": os.environ.get("SSH_AUTH_SOCK", "")}
+            "tmp_sock": tmp_sock_path, "shared": SHARED, "extra_shared": EXTRA_SHARED, "ssh_sock": os.environ.get("SSH_AUTH_SOCK", "")}
     python = os.path.realpath(probe_python)
     argv = ([codex, "sandbox", *profile_flags(str(inside_dir)), "-P", "frozen",
              "-C", str(inside_dir), "--", python, "-I", str(script), json.dumps(args)])
@@ -440,18 +451,24 @@ def main() -> int:
     ap.add_argument("--grant-python", action="store_true",
                     help="grant read on the probe interpreter's install folder (how fix 1 works)")
     ap.add_argument("--report", default="codex-confinement-report.txt")
+    ap.add_argument("--windows-elevated", action="store_true",
+                    help="add -c windows.sandbox='elevated' to the profile")
     ap.add_argument("--live", action="store_true")
     ap.add_argument("--model")
     args = ap.parse_args()
     if args.deny_tmp:
-        DENIED.extend(["/tmp", "/private/tmp"] + ([SHARED] if os.name == "nt" else []))
+        DENIED.extend([SHARED] if os.name == "nt" else ["/tmp", "/private/tmp"])
+    if args.windows_elevated:
+        WINDOWS_ELEVATED.append(True)
     if args._driver_check:
         print("DRIVER " + json.dumps(driver_check_here(Path(args.skill_dir), args._codex,
                                                        args.probe_python)))
         return 0
     codex = shutil.which("codex")
     report = ["# Codex confinement check", "", "## 1. Facts", *facts(codex),
-              "profile adds: " + (", ".join(f"'{d}'='none'" for d in DENIED) or "nothing (as shipped)")]
+              "profile adds: " + (", ".join([f"'{d}'='none'" for d in DENIED]
+                                            + (["windows.sandbox='elevated'"] if WINDOWS_ELEVATED else []))
+                                  or "nothing (as shipped)")]
     if not codex:
         report += ["", "Install Codex and re-run."]
     else:
