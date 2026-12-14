@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        os: [macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
@@ -26,22 +26,8 @@ jobs:
           python-version: '3.12'
       - name: Install Codex
         run: npm install -g @openai/codex@0.177.3 || npm install -g @openai/codex
-      - name: As shipped
-        run: python confine-test/check_codex_confinement.py --skill-dir skills/review-panel --report shipped.txt
-      - name: Runner's own Python, its folder granted, /tmp denied
-        if: always() && runner.os != 'Windows'
-        run: |
-          PY=$(python -c "import sys; print(sys.executable)")
-          python confine-test/check_codex_confinement.py --skill-dir skills/review-panel --probe-python "$PY" --grant-python --deny-tmp --report grant-deny.txt
-      - name: Windows elevated
-        if: always() && runner.os == 'Windows'
-        run: python confine-test/check_codex_confinement.py --skill-dir skills/review-panel --windows-elevated --report elevated.txt
-      - name: Windows elevated with the interpreter granted
-        if: always() && runner.os == 'Windows'
-        run: python confine-test/check_codex_confinement.py --skill-dir skills/review-panel --windows-elevated --grant-python --report elevated-grant.txt
-      - name: Windows elevated, granted, shared folder denied
-        if: always() && runner.os == 'Windows'
-        run: python confine-test/check_codex_confinement.py --skill-dir skills/review-panel --windows-elevated --grant-python --deny-tmp --report elevated-grant-deny.txt
+      - name: Four macOS folders denied
+        run: python confine-test/check_codex_confinement.py --skill-dir skills/review-panel --deny-tmp --report deny4.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:

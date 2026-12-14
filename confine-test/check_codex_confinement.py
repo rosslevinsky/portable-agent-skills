@@ -457,7 +457,8 @@ def main() -> int:
     ap.add_argument("--model")
     args = ap.parse_args()
     if args.deny_tmp:
-        DENIED.extend([SHARED] if os.name == "nt" else ["/tmp", "/private/tmp"])
+        DENIED.extend([SHARED] if os.name == "nt" else
+                      ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"])
     if args.windows_elevated:
         WINDOWS_ELEVATED.append(True)
     if args._driver_check:
