@@ -1,0 +1,44 @@
+# Throwaway: runs review-panel's confined-Codex sandbox probe on each platform.
+# Calls no model and needs no secret. Delete this branch when done.
+name: codex-confine-test
+on:
+  push:
+    branches: [codex-confine-test]
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      PYTHONIOENCODING: utf-8
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Codex
+        run: npm install -g @openai/codex@0.177.3 || npm install -g @openai/codex
+      - name: As shipped
+        run: python confine-test/check_codex_confinement.py --skill-dir skills/review-panel --report shipped.txt
+      - name: With /tmp denied
+        if: always()
+        run: python confine-test/check_codex_confinement.py --skill-dir skills/review-panel --deny-tmp --report deny-tmp.txt
+      - name: With the interpreter's folder granted
+        if: always()
+        run: python confine-test/check_codex_confinement.py --skill-dir skills/review-panel --grant-python --report grant-python.txt
+      - name: Denied and granted together
+        if: always()
+        run: python confine-test/check_codex_confinement.py --skill-dir skills/review-panel --deny-tmp --grant-python --report both.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reports-${{ matrix.os }}
+          path: '*.txt'
