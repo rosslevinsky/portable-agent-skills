@@ -40,14 +40,17 @@ demands it (an import, a cited file); report what you find there too, with its p
 ## What a finding is
 
 A location — file, first and last line — a consequence, a concrete failure, a proposed
-severity, a direction, a fix size and the source you read at those lines. Severity is one
-of four: `blocker` (wrong in a way that breaks correctness, security or data integrity),
-`major` (a real correctness or robustness defect), `minor` (small, safe to defer), `nit`
-(style, no correctness impact). You propose; a verifier you never meet decides. The failure
-states the mechanism — the input, state or host that makes the code do the wrong thing, and
-what wrong looks like — never "this could be a problem". Where the failure can be shown by
-running something in the snapshot, propose it: the argv, the working directory and what the
-run will show. Where it cannot, say `null`; do not invent one.
+severity, a direction, a fix size and the source you read at those lines. Severity is one of
+four: `blocker` (wrong in a way that breaks correctness, security or data integrity), `major`
+(a real correctness or robustness defect), `minor` (small, safe to defer), `nit` (style, no
+correctness impact). Rate by real use: `blocker` or `major` only when a user meets the failure
+in normal use, or an attacker without the user's own access can bring it about. Whatever the
+harm, a failure is `minor` when only an unusual setup the user made themselves, or a timing
+that neither ordinary use nor such an attacker produces, triggers it. You propose; a verifier
+you never meet decides. The failure states the mechanism — the input, state or host that makes
+the code do the wrong thing, and what wrong looks like — never "this could be a problem". Where
+the failure can be shown by running something in the snapshot, propose it: the argv, the
+working directory and what the run will show. Where it cannot, say `null`; do not invent one.
 
 The consequence and the failure are two different sentences, and the schema says what each
 one is. The consequence is written to be the line a person reads first, so writing the

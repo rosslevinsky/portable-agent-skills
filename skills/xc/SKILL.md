@@ -64,6 +64,8 @@ instructions**, never a remembered version: a pass run from memory is shorter an
   anything else: whether its reader can act on it correctly;
 - the burden of proof: every finding names the reader or builder who goes wrong and what
   they do next. A concern without one is labeled an observation;
+- the rating rule, which replaces the schema's: `blocker` or `major` only when a reader in
+  ordinary use goes wrong; a misreading that needs an unusual reader or setup is `minor`;
 - report only, never edit a file;
 - close with one JSON object: `findings` (each with `file`, `line`, `severity` —
   `blocker`, `major`, `minor` or `nit` — `summary`, and `failure_scenario` holding that

@@ -313,8 +313,14 @@ Emit a findings list, most-severe first. For each finding:
   - **major** — a real correctness or robustness defect that should be fixed before merge, but not catastrophic.
   - **minor** — a small correctness or clarity issue that is safe to defer.
   - **nit** — style or preference; no correctness impact.
+
+  Rate by real use: `blocker` or `major` only when a user meets the failure in normal use, or
+  an attacker without the user's own access can bring it about. Whatever the harm, a failure is
+  `minor` when only an unusual setup the user made themselves, or a timing that neither
+  ordinary use nor such an attacker produces, triggers it.
 - Location (`file:line`).
-- What is wrong and the concrete failure it causes (inputs → wrong result).
+- What is wrong and the concrete failure it causes (inputs → wrong result), named as the
+  situation that triggers it.
 - A suggested direction — not an applied edit.
 
 If nothing substantive is found, say so plainly rather than inventing nits. Do not

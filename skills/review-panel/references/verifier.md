@@ -88,12 +88,15 @@ search finding no call to the function a claim depends on is real evidence and c
 any verdict; the report counts and labels the two apart. Judge the claim the same way for
 both: what changes is the label, never the standard.
 
-**Severity.** The reader proposed one of four levels: `blocker` (breaks correctness,
-security or data integrity), `major` (a real correctness or robustness defect), `minor`
-(small, safe to defer), `nit` (style, no correctness impact). Leave it unless it is wrong;
-revise it only with a rationale saying why the proposed level does not fit, and the report
-shows both. A refuted finding keeps its proposal — the verdict already says what to do
-with it.
+**Severity.** The reader proposed one of four levels: `blocker` (breaks correctness, security
+or data integrity), `major` (a real correctness or robustness defect), `minor` (small, safe to
+defer), `nit` (style, no correctness impact). Rate by real use: `blocker` or `major` only when
+a user meets the failure in normal use, or an attacker without the user's own access can bring
+it about. Whatever the harm, a failure is `minor` when only an unusual setup the user made
+themselves, or a timing that neither ordinary use nor such an attacker produces, triggers it.
+Leave it unless it is wrong; revise it only with a rationale saying why the proposed level does
+not fit, and the report shows both. A refuted finding keeps its proposal — the verdict already
+says what to do with it.
 
 **An established finding names the test that should be red first**, the only thing that
 turns an agreement reached by reading into something a third person can check. A `refuted`
