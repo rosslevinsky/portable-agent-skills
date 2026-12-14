@@ -458,14 +458,41 @@ def has_role(role_file: str | None) -> bool:
 
 def start_command() -> str:
     """The command that starts the boss. Never a ``boss`` found on PATH: an alias is not
-    on PATH, so what that finds may be some other program of the same name."""
-    return f"python3 {shlex.quote(str(SKILL_DIR / 'boss.py'))} start"
+    on PATH, so what that finds may be some other program of the same name. It carries this
+    session's ``CLAUDE_CONFIG_DIR``, which a new tab's shell may not have: set by an alias or
+    on one command line, it is in this session alone, and without it the boss would start
+    against another folder's sessions and files."""
+    cmd = f"python3 {shlex.quote(str(SKILL_DIR / 'boss.py'))} start"
+    config = os.environ.get("CLAUDE_CONFIG_DIR")
+    # realpath, as start uses: a link followed by ".." must name the same folder.
+    return f"CLAUDE_CONFIG_DIR={shlex.quote(os.path.realpath(config))} {cmd}" if config else cmd
 
 
-def launch_command(role: Path | None = None) -> list[str]:
-    """What ``start`` runs: Claude Code named boss, with the role in its system prompt."""
+def claude_finds_skill(skill_dir: Path | None = None) -> bool:
+    """Whether Claude Code, started in the home folder, finds this skill at startup: in its
+    own folder's ``skills/`` or the home folder's ``.claude/skills/``. A project's
+    ``.claude/skills/`` below home loads only once Claude touches a file there, after the
+    first ``/boss`` prompt has already failed."""
+    here = os.path.realpath((skill_dir or SKILL_DIR).parent)
+    return any(os.path.realpath(d) == here
+               for d in (claude_dir() / "skills", HOME / ".claude" / "skills"))
+
+
+def project_of(skill_dir: Path) -> Path | None:
+    """The folder whose ``.claude/skills/`` holds this skill, which ``--add-dir`` makes Claude
+    Code load at startup; None for a copy in no ``.claude/skills/`` folder."""
+    skills = skill_dir.parent
+    return skills.parent.parent if skills.name == "skills" and skills.parent.name == ".claude" \
+        else None
+
+
+def launch_command(role: Path | None = None, add_dir: Path | None = None) -> list[str]:
+    """What ``start`` runs: Claude Code named boss, with the role in its system prompt.
+    ``--add-dir`` takes several folders, so it comes before an option that ends its list,
+    never just before the prompt."""
     role = role or SKILL_DIR / "role.md"
-    return ["claude", "-n", BOSS_NAME, "--append-system-prompt-file", str(role), "/boss"]
+    extra = ["--add-dir", str(add_dir)] if add_dir else []
+    return ["claude", "-n", BOSS_NAME, *extra, "--append-system-prompt-file", str(role), "/boss"]
 
 
 def pane_holds(pane_id: str, pid, parent_of=None) -> bool:
@@ -660,6 +687,15 @@ def cmd_start(args, execvp=None, sessions=None, alive=None) -> int:
     if not has_role(str(role)):
         print(f"boss start: {role} is missing or is not the boss role.", file=sys.stderr)
         return 2
+    add_dir = None
+    if not claude_finds_skill():
+        add_dir = project_of(SKILL_DIR)
+        if add_dir is None:
+            print(f"boss start: Claude Code does not load skills from {SKILL_DIR.parent}, so /boss "
+                  f"would not run. Install the skills in {HOME / '.claude' / 'skills'}, where "
+                  "install.py puts them by default, or in skills/ under CLAUDE_CONFIG_DIR.",
+                  file=sys.stderr)
+            return 2
     alive = alive or session_alive
     # Oldest first, so the tab named is the boss check-start keeps.
     for s in sorted(read_sessions() if sessions is None else sessions, key=start_key):
@@ -672,7 +708,7 @@ def cmd_start(args, execvp=None, sessions=None, alive=None) -> int:
     if os.environ.get("CLAUDE_CONFIG_DIR"):  # realpath: a link followed by .. must stay put
         os.environ["CLAUDE_CONFIG_DIR"] = os.path.realpath(os.environ["CLAUDE_CONFIG_DIR"])
     os.chdir(HOME)
-    argv = launch_command(role)
+    argv = launch_command(role, add_dir)
     (execvp or os.execvp)(claude, argv)
     return 0  # reached only when execvp is replaced, as in a test
 

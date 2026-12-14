@@ -454,8 +454,30 @@ class StartCommandTests(unittest.TestCase):
             self.assertIn("boss.py", boss.start_command())
 
     def test_otherwise_this_skills_own_start_command(self):
-        cmd = boss.start_command()
+        with unittest.mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CLAUDE_CONFIG_DIR", None)
+            cmd = boss.start_command()
         self.assertEqual(cmd, f"python3 {shlex.quote(str(boss.SKILL_DIR / 'boss.py'))} start")
+
+    def test_it_carries_this_sessions_config_folder(self):
+        # A new tab's shell may not have it: set by an alias, it is in this session alone.
+        with tempfile.TemporaryDirectory() as tmp:
+            config = os.path.realpath(os.path.join(tmp, "claude work"))
+            with unittest.mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": config}):
+                cmd = boss.start_command()
+        self.assertEqual(cmd, f"CLAUDE_CONFIG_DIR={shlex.quote(config)} python3 "
+                         f"{shlex.quote(str(boss.SKILL_DIR / 'boss.py'))} start")
+        self.assertIn("'", cmd.split(" python3 ")[0], "a folder with a space is quoted")
+
+    def test_claude_finds_a_skill_in_its_folders_and_nowhere_else(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            config = home / "work-config"
+            with unittest.mock.patch.object(boss, "HOME", home), \
+                    unittest.mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(config)}):
+                self.assertTrue(boss.claude_finds_skill(config / "skills" / "boss"))
+                self.assertTrue(boss.claude_finds_skill(home / ".claude" / "skills" / "boss"))
+                self.assertFalse(boss.claude_finds_skill(home / "proj" / ".claude" / "skills" / "boss"))
 
     def test_the_launch_names_the_boss_and_loads_this_skills_role(self):
         self.assertEqual(boss.launch_command(),
@@ -517,7 +539,8 @@ class StartTests(StartCheckBase):
     """``cmd_start`` with exec, tmux, PATH and the session list replaced."""
 
     def run_start(self, sessions=(), tmux="/tmp/tmux-1/default,1,0", claude="/usr/bin/claude",
-                  tmux_alive=True, tmux_says="%7", tty="/dev/pts/3", own_tty="/dev/pts/3"):
+                  tmux_alive=True, tmux_says="%7", tty="/dev/pts/3", own_tty="/dev/pts/3",
+                  finds=True):
         calls, err = [], []
         env = {"TMUX": tmux, "TMUX_PANE": "%7"} if tmux else {}
         tmux_answer = subprocess.CompletedProcess(["tmux"], 0 if tmux_alive else 1,
@@ -530,6 +553,7 @@ class StartTests(StartCheckBase):
                 unittest.mock.patch.object(boss, "launch_argv",
                                            side_effect=lambda pid: self.argv.get(pid, [])), \
                 unittest.mock.patch.object(boss, "panes_or_none", return_value=[]), \
+                unittest.mock.patch.object(boss, "claude_finds_skill", return_value=finds), \
                 unittest.mock.patch.object(boss, "HOME", self.root), \
                 unittest.mock.patch.object(boss.os, "chdir") as chdir, \
                 unittest.mock.patch("sys.stderr") as stderr:
@@ -549,6 +573,24 @@ class StartTests(StartCheckBase):
         self.assertEqual(code, 0)
         self.assertEqual(calls, [(os.path.abspath("/usr/bin/claude"), boss.launch_command())])
         chdir.assert_called_once_with(self.root)
+
+    def test_refuses_a_copy_in_no_claude_skills_folder(self):
+        # This test's copy is the repository's skills/boss, which no .claude folder holds.
+        code, calls, printed, _ = self.run_start(finds=False)
+        self.assertEqual((code, calls), (2, []))
+        self.assertIn("/boss would not run", printed)
+
+    def test_a_project_copy_is_loaded_with_add_dir(self):
+        skill = self.root / "proj" / ".claude" / "skills" / "boss"
+        skill.mkdir(parents=True)
+        (skill / "role.md").write_text(self.role.read_text(encoding="utf-8"), encoding="utf-8")
+        with unittest.mock.patch.object(boss, "SKILL_DIR", skill):
+            code, calls, _, _ = self.run_start(finds=False)
+        self.assertEqual(code, 0)
+        self.assertEqual(calls[0][1], ["claude", "-n", "boss", "--add-dir", str(self.root / "proj"),
+                                       "--append-system-prompt-file", str(skill / "role.md"),
+                                       "/boss"])
+        self.assertEqual(boss.role_file_of(calls[0][1], str(self.root)), str(skill / "role.md"))
 
     def test_refuses_outside_tmux(self):
         code, calls, printed, _ = self.run_start(tmux=None)

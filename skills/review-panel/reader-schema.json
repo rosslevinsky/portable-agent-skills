@@ -35,7 +35,7 @@
           "severity": {
             "type": "string",
             "enum": ["blocker", "major", "minor", "nit"],
-            "description": "PROPOSED. blocker = wrong in a way that breaks correctness, security, or data integrity; major = a real correctness or robustness defect, not catastrophic; minor = a small correctness or clarity issue safe to defer; nit = style or preference with no correctness impact. A verifier may revise it with a stated rationale."
+            "description": "PROPOSED. blocker = wrong in a way that breaks correctness, security, or data integrity; major = a real correctness or robustness defect, not catastrophic; minor = a small correctness or clarity issue safe to defer; nit = style or preference with no correctness impact. Rate by real use: blocker or major only when a user meets the failure in normal use, or an attacker without the user's own access can bring it about; whatever the harm, a failure is minor when only an unusual setup the user made themselves, or a timing that neither ordinary use nor such an attacker produces, triggers it. A verifier may revise it with a stated rationale."
           },
           "consequence": {
             "type": "string",

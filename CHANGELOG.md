@@ -8,6 +8,34 @@ Versions use [Calendar Versioning](https://calver.org/) in the form
 A MICRO bump in the same month indicates a follow-up release; a new month
 starts from `.0` again.
 
+## [2026.12.3] - 2026-12-14
+
+### Changed
+
+- **Reviewers rate findings by real use.** diff-review and review-panel rate a finding blocker
+  or major only when a user meets the failure in normal use, or an attacker without the user's
+  own access can bring it about. A failure is minor when only an unusual setup the user made,
+  or a timing that neither ordinary use nor such an attacker produces, can trigger it, so it no
+  longer stops a phase gate or tops a report. xc rates a document finding blocker or major only
+  when a reader in ordinary use would go wrong, and minor when only an unusual reader or setup
+  would.
+
+### Fixed
+
+- **The start command `/boss` prints keeps your `CLAUDE_CONFIG_DIR`.** When the session that
+  ran `/boss` had it set, as an alias or a one-line prefix does, the printed command now
+  starts with it, so the boss starts against the same sessions and files. Before, run in a new
+  tab without that setting, it started against `~/.claude`. If a boss started that way left
+  files in `~/.claude/boss/` that you want, exit it first, then move them into `boss/` under
+  your `CLAUDE_CONFIG_DIR`, adding to a `decisions.jsonl` already there rather than replacing it.
+- **A boss skill installed in one project starts a working boss.** The boss starts in your
+  home folder, where Claude Code does not load a project's skills at startup, so its first
+  `/boss` did not run. `boss.py start` now passes that project with `--add-dir`, which loads
+  them. If you start or resume it by hand, add the same `--add-dir` yourself, before
+  `--append-system-prompt-file`, since it takes every folder that follows. A copy outside
+  `~/.claude/skills`, `skills/` under `CLAUDE_CONFIG_DIR` and any `.claude/skills/` folder is
+  refused, with where to install instead.
+
 ## [2026.12.2] - 2026-12-14
 
 ### Added
@@ -1233,6 +1261,7 @@ release](README.md#installing-a-previous-release) to return to it.
 
 Initial release.
 
+[2026.12.3]: https://github.com/rosslevinsky/portable-agent-skills/releases/tag/v2026.12.3
 [2026.12.2]: https://github.com/rosslevinsky/portable-agent-skills/releases/tag/v2026.12.2
 [2026.12.1]: https://github.com/rosslevinsky/portable-agent-skills/releases/tag/v2026.12.1
 [2026.12.0]: https://github.com/rosslevinsky/portable-agent-skills/releases/tag/v2026.12.0

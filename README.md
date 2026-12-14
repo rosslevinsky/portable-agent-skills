@@ -298,8 +298,13 @@ owns, or check it for hangs.
 python3 ~/.claude/skills/boss/boss.py start
 ```
 
-If you installed the skills somewhere other than `~/.claude/skills`, give the path to your
-copy of `boss/boss.py`. It checks that you are in tmux and that no boss is already running.
+If you installed the skills somewhere else, give the path to your copy of `boss/boss.py`. A
+copy in `skills/` under `CLAUDE_CONFIG_DIR` works as it is. A copy in one project's
+`.claude/skills/` is loaded with `--add-dir` that project; add the same `--add-dir` to the
+commands below that start or resume the boss by hand, before `--append-system-prompt-file`,
+since it takes every folder that follows. `start` refuses a copy anywhere else,
+because Claude Code would not load it. It checks that you are in tmux and that no boss is
+already running.
 Then it changes to your home folder and starts Claude Code with this command. You can type
 the command yourself, but then nothing checks first for a boss that is already running:
 
