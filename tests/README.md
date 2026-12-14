@@ -16,7 +16,7 @@ leaves a reader learning what this directory contains by running it instead of r
 
 | Suite | What it asserts |
 | --- | --- |
-| `test_boss.py` | The boss skill's `boss.py`: the snapshot never opens a `.key` file and counts a session live only while its process is the one that wrote the record, the hang check only reports, and the decision log only appends |
+| `test_boss.py` | The boss skill's `boss.py`: the snapshot never opens a `.key` file and counts a session live only while its process is the one that wrote the record, the hang check only reports, the decision log only appends, `start` refuses outside tmux or while a boss runs and otherwise becomes `claude` with the role, and the start check passes only a session started with the role and named `boss`, and otherwise names the command that starts the boss, or the tab where the boss already runs |
 | `test_decisions_ledger.py` | A `DECISIONS.md` holds rationale that has LEFT the runtime path, not a second copy of it |
 | `test_encoding_hygiene.py` | Every text file read or written by shipped Python names its encoding |
 | `test_extract_frames.py` | `extract-frames.sh` must not report success over a caller's bad argument |

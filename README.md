@@ -28,7 +28,9 @@ throughout. Neither runtime loads a skill from a command table; both decide from
 own description, so naming it in an ordinary sentence works in either: "run the cyw skill",
 "security review this codebase", "verify the UI". If a skill you wanted does not trigger, say
 its name. None of this works until the skills are installed — see
-[Installation](#installation).
+[Installation](#installation). One skill is the exception: the boss works only in Claude
+Code, and is started from a shell with its own command, not typed in a session. Its section
+says how.
 
 ### `/cyw` — check your work, any time, anywhere
 
@@ -280,40 +282,109 @@ reads whatever you point it at, for whatever problem you state.
 
 ### `/boss` — one session that coordinates the others
 
-Use it when you run several Claude Code sessions on one machine, each in its own tmux tab,
-and lose track of which tab is doing what. The boss is one more session, in its own tab. It
-surveys the other tabs, settles which tab owns each piece of work, passes your decisions to
-the tab that owns the work, reports a session that looks hung, and closes a tab by handoff.
-It does no project work itself. It needs Claude Code in tmux on Linux or macOS, and
-Python 3.
+The boss is a Claude Code session that keeps track of your other sessions, one per tmux tab.
+Use it when you run several sessions on one machine and lose track of which tab is doing
+what. It does no project work itself.
 
-**Start it with its role file**, in a tab of its own:
+**It works only in Claude Code.** It reads Claude Code's records of its running sessions and
+messages them through Claude Code, and Codex has neither. So the boss cannot run in Codex,
+and it coordinates only the Claude Code sessions on the machine. A survey still shows a Codex
+tab's screen, as it does any tmux tab, but the boss cannot message that tab, settle what it
+owns, or check it for hangs.
+
+**How to start it.** In a new tmux tab, run:
 
 ```bash
-claude -n boss --append-system-prompt-file ~/.claude/skills/boss/role.md
+python3 ~/.claude/skills/boss/boss.py start
 ```
 
-That is the default install folder; if you installed the skills elsewhere, use your copy of
-`boss/role.md`. Then type `/boss`. `-n boss` is the name the other sessions use to message
-it.
+If you installed the skills somewhere other than `~/.claude/skills`, give the path to your
+copy of `boss/boss.py`. It checks that you are in tmux and that no boss is already running.
+Then it changes to your home folder and starts Claude Code with this command. You can type
+the command yourself, but then nothing checks first for a boss that is already running:
 
-**Why the flag matters.** The role file tells the session it is the boss. Loaded with
-`--append-system-prompt-file`, it becomes part of the system prompt, and the system prompt
-survives `/clear` and compaction. A role given in a chat message, or by the skill alone, is
-gone after the next `/clear`. Resuming needs the same flag:
-`claude --resume <id> --append-system-prompt-file <the same file>`. A session resumed
-without it keeps its role only until its next `/clear` or compaction. So if a tool brings
-your tmux tabs back after a reboot, it must resume the boss with this flag too. `/boss`
-checks at the start and tells you when the role is missing.
+```bash
+claude -n boss --append-system-prompt-file ~/.claude/skills/boss/role.md "/boss"
+```
 
-**Its files**, all in `~/.claude/boss/`:
+- `-n boss` names the session `boss`. The other sessions send it messages by that name.
+- `--append-system-prompt-file` adds the boss's rules, in `role.md`, to the system prompt.
+- `"/boss"` is the first prompt. It runs the skill, which surveys your tabs.
+
+To start it by typing `boss`, add this line to your shell's startup file, such as
+`~/.bashrc` or `~/.zshrc`:
+
+```bash
+alias boss='python3 ~/.claude/skills/boss/boss.py start'
+```
+
+**When to run the command, and when to use the skill.**
+
+| Situation | What to do |
+|---|---|
+| No boss is running: first time, after you exit it, or after a reboot | In a new tmux tab, type `boss` if you added the alias, or run `python3 ~/.claude/skills/boss/boss.py start`. The new boss reads its files and carries on. |
+| You cleared the boss with `/clear` | Nothing. Its rules make it run the skill again before it answers you. |
+| You want a fresh survey, or one tab to hand its work to another and close | In the boss's tab, ask in plain words ("survey the tabs", "close tab 4 into tab 2"), or type `/boss survey` or `/boss handoff`. |
+| You are in any other tab, or forgot the command | Typing `/boss` there does no harm: the skill stops and names the boss's tab, or prints the command to start one. |
+
+The command starts the boss session. The skill is the list of procedures the boss follows
+once it is running. The command sends `/boss` once, as the first prompt, so you never need to
+type it to get started.
+
+**Using it.** Keep working in your project tabs as before. Go to the boss's tab to ask what
+every tab is doing, who owns a piece of work, or which tab looks stuck. It looks for stuck tabs
+during each survey, so ask for a survey to check again. Give it your decisions there too. The
+boss sends each decision to the tab that owns the work, and that tab replies to confirm. The
+boss checks a tab's commits, files and pull request before it reports the work as done. It
+changes nothing in a project itself, and it cannot approve a permission prompt in another tab:
+you answer those in that tab.
+
+A handoff closes a tab, so you approve it first. The leaving tab writes a handoff file in a
+repository, commits only its own changes, and checks that its worktrees are pushed. It copies
+anything it needs out of its scratchpad, because closing the tab deletes it. Then the boss
+checks that work and closes the tab.
+
+**If you type `/boss` in an ordinary session, the skill stops before doing anything.** The
+session stays open. The skill says why this session is not the boss and prints the command
+to start one. If a boss is already running, it names that tab instead. A session named `boss`
+that was started without the rules stops the same way, and tells you to exit it, because
+messages meant for the boss reach it while it holds that name. The real boss warns you about
+any such session too.
+
+**Why the rules are a file and not part of the skill.** Claude Code reads a system prompt
+file only when a session starts, and the system prompt stays through `/clear` and
+compaction. A skill's text is part of the conversation, so `/clear` erases it. The rules
+must never be lost, so they go in `role.md`, loaded at launch. The skill holds the
+procedures, which the boss reruns when it needs them: the survey, the decision log and the
+handoff.
+
+**What it does.** The boss surveys the other tabs, settles which tab owns each piece of
+work, passes your decisions to the tab that owns the work, reports a session that looks
+hung, and closes a tab by handoff. It needs Claude Code in tmux on Linux or macOS, and
+Python 3.
+
+**Resuming needs the same flag.** Starting a new boss with `boss.py start` is always safe,
+because the boss keeps its state in files. If you would rather resume the old session, so
+that its conversation comes back too, pass the role file again:
+
+```bash
+claude --resume <id> --append-system-prompt-file ~/.claude/skills/boss/role.md
+```
+
+A boss resumed without `--append-system-prompt-file` loses its rules at its next `/clear` or
+compaction, and `/boss` refuses to run in it. Any tool that brings your tmux tabs back after
+a reboot must pass the flag the same way. Never resume a boss that is still running, or one
+that such a tool has already brought back: that starts a second copy of the same session.
+
+**Its files**, all in `~/.claude/boss/`, or in `boss/` under `CLAUDE_CONFIG_DIR` when you
+set it:
 
 | File | What it holds | Written by |
 |---|---|---|
 | `state.md` | the current picture: each tab, what it owns, what it waits on | the boss session, in full each time |
 | `decisions.jsonl` | every decision: who it went to, and when it was sent, acknowledged and shown done | `boss.py log`, append-only |
 | `snapshot.json` | each tab's session ID, folder and role file | `boss.py snapshot` |
-| `hangs.json` | sessions marked busy whose transcript has not changed for 30 minutes | `boss.py hangcheck` |
+| `hangs.json` | sessions marked busy whose transcript has not changed for 30 minutes, or that have none | `boss.py hangcheck` |
 
 A new boss session picks up from these files, not from any conversation, so you can
 `/clear` it or start it again at any time. Uninstalling the pack leaves the folder in place.
@@ -391,7 +462,7 @@ runtimes.
 | `web-verify` | Screenshots a running web UI and inspects the images against anchored assertions. After changing UI; needs an existing Playwright setup | Degraded |
 | `demo-video` | Records a guided-tour walkthrough of a finished feature with timed subtitles. When the feature is done and you want to show it | Degraded |
 | `extract-hooks` | Moves non-UI logic out of `.tsx` components into custom hooks. React and TypeScript only | Full |
-| `boss` | Coordinates the other Claude Code sessions on one machine, one per tmux tab: surveys them, settles who owns what, keeps a state file and a decision log, and reports sessions that look hung. Its role is a file loaded at launch. Claude Code in tmux on Linux or macOS only | Runtime-limited |
+| `boss` | Coordinates the other Claude Code sessions on one machine, one per tmux tab: surveys them, settles who owns what, keeps a state file and a decision log, and reports sessions that look hung. Start it with the command in its section above, not by typing `/boss`: its role is a file loaded at launch. Claude Code in tmux on Linux or macOS only | Runtime-limited |
 
 Not sure which of the review skills you want? Read [`REVIEWS.md`](REVIEWS.md).
 
@@ -438,10 +509,11 @@ python3 install.py --target DIR # one directory instead of the two defaults
 
 **`install.py` requires Python 3.10+**, and three skills need it whether or not you use the
 installer: `plan-duel` and `review-panel` refuse to run without it, and `diff-review`'s
-cross-model step needs it too. Because the installer needs it as well, a missing interpreter
-is reported once, clearly, at install time, instead of leaving you with a skill that fails
-days later. Install as a plugin or by hand and you need no interpreter for the others — every other
-skill in the pack is plain Markdown.
+cross-model step needs it too. `boss` needs Python 3 for its own script. Because the
+installer needs it as well, a missing interpreter is reported once, clearly, at install
+time, instead of leaving you with a skill that fails days later. Install as a plugin or by
+hand and you need no interpreter for the others — every other skill in the pack is plain
+Markdown.
 
 Four things worth knowing about how it behaves:
 
