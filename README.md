@@ -178,6 +178,9 @@ runs in either direction (Claude-driven or Codex-driven):
 
 For code you did not write, pass `--untrusted`. The reviewer can then only read the change,
 in the same way as an untrusted `/review-panel` run, and nothing from the reviewed tree runs.
+A Codex reviewer runs in the sandbox described in the `/review-panel` section below. Where
+that sandbox is not available, Windows included, Claude reviews instead; if Claude cannot
+launch either, the review stops and says it did not run.
 It reviews committed changes only, so commit a patch before you review it this way.
 
 Either way, only **blocker/major** findings block a commit; style nits are recorded as non-blocking
@@ -264,8 +267,13 @@ change carries. So by default the review runs in untrusted mode. Claude agents c
 and search files. They load no settings file and no connectors, and every hook is off, except
 what your organization's managed settings impose, which no option can remove. Codex
 runs in its own sandbox, which lets it read only the copy it is given, with no writes and no
-network. If this machine cannot hold Codex to that, Claude takes its place and the report says
-so. To review your own branch outside untrusted mode, pass `pr-job --trusted`. That changes
+network. The commands it runs inherit only basic environment variables such as `PATH` and
+`HOME`, not the API keys and tokens in your shell. On macOS the sandbox also denies `/tmp`
+and `/var/tmp`, which Codex's own rules would leave open, so keep the run folder outside
+them. If this machine cannot hold Codex to its sandbox, Claude takes its place where a
+Claude lane is configured, and the report says so; with no Claude lane, the run stops.
+Codex cannot be held on Windows, on Linux without bubblewrap or user namespaces, or on
+macOS with the run folder under `/tmp` or `/var/tmp`. To review your own branch outside untrusted mode, pass `pr-job --trusted`. That changes
 only this setting: the speed settings above stay as they are. You can also run any review in
 untrusted mode with `--untrusted`.
 

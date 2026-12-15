@@ -7545,8 +7545,10 @@ if argv[0] == "sandbox":
     if mode == "leak":
         sys.exit(subprocess.run(command, stdin=subprocess.DEVNULL).returncode)
     directory = argv[argv.index("-C") + 1]
+    # `shared` is macOS without the denied entries: /tmp and /var/tmp stay open.
+    env = dict(os.environ, FAKE_OPEN="/tmp" + os.pathsep + "/var/tmp" if mode == "shared" else "")
     sys.exit(subprocess.run([command[0], "-I", str(here / "confine.py"), directory,
-                             *command[2:]], stdin=subprocess.DEVNULL).returncode)
+                             *command[2:]], stdin=subprocess.DEVNULL, env=env).returncode)
 task = sys.stdin.buffer.read()
 payload = here / ("payload-" + secrets.token_hex(6) + ".md")
 payload.write_bytes(task)
@@ -7567,9 +7569,13 @@ print(json.dumps({"type": "turn.completed"}), flush=True)
 FAKE_CONFINE = r'''
 import builtins, os, runpy, socket, sys
 root = os.path.realpath(sys.argv[1])
+opened = [os.path.realpath(p) for p in os.environ.get("FAKE_OPEN", "").split(os.pathsep) if p]
 real_open = builtins.open
 def guarded(path, mode="r", *args, **kwargs):
-    if not os.path.realpath(path).startswith(os.path.join(root, "")):
+    real = os.path.realpath(path)
+    if any(real.startswith(os.path.join(folder, "")) for folder in opened):
+        return real_open(path, mode, *args, **kwargs)
+    if not real.startswith(os.path.join(root, "")):
         raise FileNotFoundError(path)
     if any(flag in mode for flag in "wax+"):
         raise PermissionError(path)
@@ -7675,8 +7681,20 @@ class AnUntrustedRunWithAConfinedCodexLane(_Untrusted):
         where = set()
         for seen in launches:
             argv, cwd = seen["argv"], seen["cwd"]
+            # Judged as the caller wrote it: the launch adds the core environment, and on
+            # macOS the denied folders, which the judge, run before the launch, never sees.
+            denied = ", " + ", ".join(f"'{p}'='none'" for p in review_runner.MACOS_DENIED)
+            judged = [part.replace(denied + "}", "}") if part.startswith("permissions.")
+                      else part for part in argv]
+            env = list(review_runner.CODEX_SHELL_ENVIRONMENT)
+            at = next(i for i in range(len(judged)) if judged[i:i + 2] == env)
+            judged = judged[:at] + judged[at + 2:]
+            if sys.platform == "darwin":
+                self.assertTrue(any(part.startswith("permissions.") and part.endswith(denied + "}")
+                                    for part in argv),
+                                "the launch did not deny the shared folders")
             self.assertEqual(review_runner.untrusted_argv_problems(
-                [str(self.codex), *argv], cwd), [], argv)
+                [str(self.codex), *judged], cwd), [], argv)
             self.assertEqual(os.path.realpath(argv[argv.index("-C") + 1]),
                              os.path.realpath(cwd))
             self.assertEqual(argv[-1], driver.CONFINED_PROMPT)
@@ -7786,6 +7804,90 @@ class AConfinedCodexThatCannotBeEnforcedFallsBackToClaude(_Untrusted):
         self.assertEqual(argv[-4:], ["-P", "frozen", "-C", str(Path("/frozen"))])
         self.assertNotIn("--ignore-user-config", argv)
         self.assertNotIn("⟪prompt⟫", argv)
+
+
+class TheConfinementCheckTestsWhatTheSandboxMustBlock(unittest.TestCase):
+    """The pre-flight check of a confined Codex lane. It must start its interpreter
+    wherever that is installed, ask the sandbox about the shared folders macOS opens unless
+    the profile denies them,
+    and on macOS deny them the way the supervisor's launch does."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="rp-confine-check-"))
+        self.addCleanup(_discard, self.tmp)
+        self.program = _fake_codex_program(self)
+
+    def lane(self):
+        mode = driver.ModeSpec(command=tuple(confined_codex_command(self.program)),
+                               permission="reads its working directory only",
+                               result_mode="stream-transcript", idle=30, deadline=60)
+        return driver.LaneSpec(runtime="codex", model="m", account="", adapter="fake",
+                               modes={driver.READ_ONLY: mode}, untrusted=True)
+
+    def table(self):
+        argv = json.loads((self.tmp / "sandbox-argv.jsonl").read_text(
+            encoding="utf-8").splitlines()[-1])
+        return next(part for part in argv if part.startswith("permissions.frozen.filesystem="))
+
+    def test_the_check_may_read_its_own_interpreter_installation(self):
+        self.assertIsNone(driver.confinement_problem(self.lane()))
+        for folder in driver._interpreter_folders(sys.executable, sys.base_prefix):
+            if "'" not in folder:
+                self.assertIn(f"'{folder}'='read'", self.table())
+
+    def test_on_macos_the_check_denies_what_the_supervisor_denies(self):
+        self.assertEqual(driver._MACOS_DENIED, review_runner.MACOS_DENIED)
+        # The home directory is the fixture's: a simulated macOS whose temporary directory
+        # lies under /tmp makes its check folder under ~/Library/Caches, never the real one.
+        with mock.patch.object(driver.Path, "home", return_value=self.tmp):
+            self.assertIsNone(driver.confinement_problem(self.lane(), platform="darwin"))
+        for path in driver._MACOS_DENIED:
+            self.assertIn(f"'{path}'='none'", self.table())
+        driver.confinement_problem(self.lane(), platform="linux")
+        self.assertNotIn("'none'", self.table())
+
+    @unittest.skipUnless(os.name == "posix", "the shared folders are POSIX paths")
+    def test_a_sandbox_that_leaves_the_shared_folders_open_is_not_confinement(self):
+        (self.tmp / "sandbox-mode.txt").write_text("shared", encoding="utf-8")
+
+        def made():
+            return {path for folder in driver._SHARED_FOLDERS if os.path.isdir(folder)
+                    for path in Path(folder).glob("rp-confine-*.txt")}
+        before = made()
+        problem = driver.confinement_problem(self.lane())
+        self.assertIsNotNone(problem)
+        self.assertIn("shared", problem)
+        self.assertEqual(made() - before, set(), "the check left a file in a shared folder")
+
+    def test_on_macos_the_check_keeps_its_folder_out_of_the_denied_folders(self):
+        with mock.patch.object(driver.tempfile, "gettempdir", return_value="/tmp"), \
+                mock.patch.object(driver.Path, "home", return_value=self.tmp):
+            self.assertEqual(driver._check_parent("darwin"),
+                             str(self.tmp / "Library" / "Caches"))
+            self.assertIsNone(driver._check_parent("linux"))
+        blocked = self.tmp / "file"
+        blocked.write_text("", encoding="utf-8")
+        with mock.patch.object(driver.tempfile, "gettempdir", return_value="/tmp"), \
+                mock.patch.object(driver.Path, "home", return_value=blocked):
+            self.assertIsNone(driver._check_parent("darwin"))
+
+    def test_an_interpreter_outside_its_installation_gets_its_own_folder(self):
+        prefix = self.tmp / "install"
+        (prefix / "bin").mkdir(parents=True)
+        elsewhere = self.tmp / "links"
+        elsewhere.mkdir()
+        real = os.path.realpath
+        self.assertEqual(driver._interpreter_folders(str(prefix / "bin" / "python"),
+                                                     str(prefix)), [real(prefix)])
+        self.assertEqual(driver._interpreter_folders(str(elsewhere / "python"), str(prefix)),
+                         [real(prefix), real(elsewhere)])
+
+    @unittest.skipUnless(os.name == "posix", "the denied folders are POSIX paths")
+    def test_on_macos_a_run_directory_under_a_denied_folder_cannot_hold_a_confined_lane(self):
+        self.assertIn("macOS", driver.macos_denied_problem(Path("/tmp/runs/r1"), "darwin"))
+        self.assertIsNone(driver.macos_denied_problem(Path("/tmp/runs/r1"), "linux"))
+        self.assertIn("macOS", driver.macos_denied_problem(Path("/var/tmp/r1"), "darwin"))
+        self.assertIsNone(driver.macos_denied_problem(Path("/srv/runs/r1"), "darwin"))
 
 
 class TheCopyIsTheArchive(_Case):

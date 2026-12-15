@@ -8,6 +8,28 @@ Versions use [Calendar Versioning](https://calver.org/) in the form
 A MICRO bump in the same month indicates a follow-up release; a new month
 starts from `.0` again.
 
+## [2026.12.4] - 2026-12-15
+
+### Fixed
+
+- **An untrusted review keeps its second model on more machines.** In untrusted mode,
+  review-panel checks that Codex's sandbox holds before it uses the Codex lane. That check
+  could not start when Python was installed where the sandbox does not let it read, such as
+  under your home folder or `/Library/Frameworks`, and so sent the lane to Claude. The check
+  may now read Python's own installation. An untrusted run left unfinished from the previous release may refuse to resume,
+  because its saved choice of reviewer no longer matches the check: finish it before
+  upgrading, or start a new run.
+- **A confined Codex is confined more tightly.** Commands it runs inherit only basic
+  environment variables such as `PATH` and `HOME`, not the API keys and tokens in your shell.
+  On macOS it can no longer read or write `/tmp` and `/var/tmp`, which Codex's own sandbox
+  left open there; keep the run folder outside them. The check now tries to read a file in
+  `/tmp` and to write in both folders, so a Codex release that reopens them for writing
+  sends the lane to Claude instead.
+- **The docs say where Codex cannot be confined.** On Windows, Codex cannot limit reads to
+  one folder, so diff-review and review-panel use Claude there. The same holds on Linux
+  without bubblewrap or user namespaces. Where no Claude lane can take Codex's place, the
+  run stops.
+
 ## [2026.12.3] - 2026-12-14
 
 ### Changed
@@ -1261,6 +1283,7 @@ release](README.md#installing-a-previous-release) to return to it.
 
 Initial release.
 
+[2026.12.4]: https://github.com/rosslevinsky/portable-agent-skills/releases/tag/v2026.12.4
 [2026.12.3]: https://github.com/rosslevinsky/portable-agent-skills/releases/tag/v2026.12.3
 [2026.12.2]: https://github.com/rosslevinsky/portable-agent-skills/releases/tag/v2026.12.2
 [2026.12.1]: https://github.com/rosslevinsky/portable-agent-skills/releases/tag/v2026.12.1

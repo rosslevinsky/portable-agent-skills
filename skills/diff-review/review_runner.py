@@ -1502,6 +1502,58 @@ _CODEX_PROFILE_NAME = re.compile(r"[A-Za-z0-9_-]+\Z")
 _CODEX_MINIMAL = ":minimal"
 # A profile path holding one of these is a pattern, not one directory.
 _GLOB_CHARACTERS = frozenset("*?[]{}")
+# **macOS lets a confined session read and write these whatever the profile grants**, unless
+# the profile names them with no access: without these entries a command may list /tmp,
+# read, change and create files there, and write /var/tmp; with them, none of that. The
+# supervisor adds them on macOS, after the command is judged, so the
+# spelling a caller writes is the same on every platform. Not on Linux, where bubblewrap
+# already hides /tmp and an entry would also hide a reviewed directory under it, and not on
+# Windows, where Codex refuses a POSIX path. review_panel_run.py keeps a copy for its
+# pre-flight check; a test holds the two equal.
+MACOS_DENIED = ("/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp")
+
+
+def _macos_denied_problem(readable, platform=None):
+    """Why a confined Codex cannot read ``readable`` on this platform, or ``None``: on
+    macOS a denied folder hides every directory under it, granted or not."""
+    if (platform or sys.platform) != "darwin":
+        return None
+    real = os.path.realpath(readable)
+    for denied in MACOS_DENIED:
+        if _same_or_inside(real, os.path.realpath(denied)):
+            return (f"{readable!r} lies under {denied}, which a confined codex cannot read on "
+                    f"macOS; put the directory under review somewhere else")
+    return None
+
+
+# **Every command a confined session runs would otherwise see this process's whole
+# environment**, secrets included: Codex's default policy passes a variable named
+# *_API_KEY, *_SECRET or *_TOKEN to the shell like any other, and a session told by the
+# reviewed tree to print them can put them in its report. `core` keeps the few a shell needs, such as PATH
+# and HOME, and Codex itself keeps its own, so its sign-in still works. Added at launch on
+# every platform, like MACOS_DENIED, and refused from a caller as any unknown setting is.
+CODEX_SHELL_ENVIRONMENT = ("-c", "shell_environment_policy.inherit='core'")
+
+
+def confined_codex_launch_argv(cmd, platform=None):
+    """``cmd``, an admitted confined Codex, as it launches: its shell commands get the
+    core environment alone, and on macOS its profile's filesystem table also gives each of
+    MACOS_DENIED no access."""
+    out = list(cmd)
+    # Options only: what follows `--` is the prompt, which may hold any text.
+    end = out.index("--") if "--" in out else len(out)
+    if (platform or sys.platform) == "darwin":
+        entries = [f"'{path}'='none'" for path in MACOS_DENIED]
+        for i, part in enumerate(out[:end]):
+            head, sep, value = (part.partition("=") if part.startswith("--config=")
+                                else ("", "", part))
+            key, eq, table = value.partition("=")
+            if eq and re.fullmatch(r"permissions\.[A-Za-z0-9_-]+\.filesystem", key.strip()) \
+                    and table.rstrip().endswith("}"):
+                body = table.rstrip()[:-1].rstrip()
+                joined = ", ".join(entries) if body.endswith("{") else ", " + ", ".join(entries)
+                out[i] = head + sep + key + eq + body + joined + "}"
+    return out[:end] + list(CODEX_SHELL_ENVIRONMENT) + out[end:]
 
 
 def _toml_string(text, at):
@@ -1606,7 +1658,7 @@ def _readable_directory_problem(path):
     return None
 
 
-def untrusted_codex_problems(cmd, cwd=None):
+def untrusted_codex_problems(cmd, cwd=None, platform=None):
     """Why ``cmd`` is not a confined, read-only Codex session, or ``[]``.
 
     The shape it admits::
@@ -1619,6 +1671,7 @@ def untrusted_codex_problems(cmd, cwd=None):
             -C <DIR> -- "<prompt>"
 
     ``<DIR>`` is one absolute directory, and where ``cwd`` is given it must be that one.
+    On macOS it may not lie under one of MACOS_DENIED, which the launch denies.
     The prompt follows ``--`` so that no word of it can be read as a subcommand.
     """
     problems = []
@@ -1702,7 +1755,7 @@ def untrusted_codex_problems(cmd, cwd=None):
         for path in others:
             if filesystem[path] != "read":
                 problems.append(f"the profile grants {path!r} {filesystem[path]!r}, not read")
-            reason = _readable_directory_problem(path)
+            reason = _readable_directory_problem(path) or _macos_denied_problem(path, platform)
             if reason:
                 problems.append(reason)
         if len(others) == 1:
@@ -1905,6 +1958,8 @@ def _preflight(args, backend=None):
                             "through --untrusted-read and --add-dir")
         if problems:
             raise _Refused("untrusted mode refuses this command: " + "; ".join(problems))
+        if _program_name(cmd[0]) == UNTRUSTED_CODEX_PROGRAM:
+            cmd = confined_codex_launch_argv(cmd)
     if getattr(args, "stdin_file", None) and not os.path.isfile(args.stdin_file):
         raise _Refused(f"--stdin-file {args.stdin_file} is not a file")
 

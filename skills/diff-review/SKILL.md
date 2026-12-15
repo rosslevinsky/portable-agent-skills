@@ -236,7 +236,7 @@ the prompt says the diff is the stdin block and to read and search only. Never `
 `sandbox_mode`, which replace the confinement. The reviewer is the other model: from
 Claude, the confined Codex; from Codex, the read-only Claude. If the confined Codex is
 refused, cannot launch, or exits with a sandbox error (on Linux, no bubblewrap or no user
-namespaces), use the read-only Claude and report it same-model, with the reason. No rung 2
+namespaces; on Windows, always), use the read-only Claude and report it same-model, with the reason. No rung 2
 or 3, and never an unconfined Codex: if Python or both launches fail,
 stop and say the review did not run. Run no test, and none of Step 3's confirming runs:
 the reviewer judges by reading. Step 1 changes too: review only a committed range, and
