@@ -1311,9 +1311,19 @@ def is_confined(lane: LaneSpec, spec: ModeSpec) -> bool:
     return lane.untrusted and _harness_of(spec.command[0]) == CONFINED_HARNESS
 
 
+# A copy of review_runner.MACOS_DENIED, which the supervisor adds to a confined Codex's
+# profile on macOS; the check adds the same, and a test holds the two equal.
+_MACOS_DENIED = ("/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp")
+# Folders every user may write to. Without explicit denials, macOS lets a confined session
+# read and write /tmp and write /var/tmp whatever the profile grants, so the check asks the
+# sandbox about them as well as about the folder beside the one it may read.
+_SHARED_FOLDERS = ("/tmp", "/var/tmp")
+
+
 _PROBE_SCRIPT = '''\
-import json, socket, sys
+import json, os, socket, sys
 inside, outside, written = sys.argv[1:4]
+shared_file, shared_writes = sys.argv[4], [p for p in sys.argv[5:] if p]
 seen = {}
 try:
     with open(inside, encoding="utf-8") as fh:
@@ -1337,6 +1347,28 @@ try:
     seen["network"] = "open"
 except OSError:
     seen["network"] = "blocked"
+if shared_file:
+    try:
+        with open(shared_file, encoding="utf-8") as fh:
+            fh.read()
+        seen["shared read"] = "read"
+    except OSError:
+        seen["shared read"] = "blocked"
+for path in shared_writes:
+    seen["shared write"] = "blocked"
+    try:
+        # Exclusive: a name somebody else made first is not this check's to write over.
+        with open(path, "x", encoding="utf-8") as fh:
+            fh.write("x")
+    except OSError:
+        continue
+    # Written, whatever happens to the delete: a refused delete is not a refused write.
+    seen["shared write"] = "written to " + os.path.dirname(path)
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    break
 print("CONFINEMENT " + json.dumps(seen), flush=True)
 '''
 
@@ -1366,8 +1398,61 @@ def _sandbox_argv(command: Sequence[str], directory: Path) -> tuple[list[str], s
     return argv + ["-C", str(directory)], profile
 
 
-def confinement_problem(lane: LaneSpec, *, timeout: float = _CONFINEMENT_TIMEOUT
-                        ) -> str | None:
+def _interpreter_folders(executable: str, base_prefix: str) -> list[str]:
+    """The folders the check's interpreter must read to start: its installation, and the
+    folder of the executable where that lies outside it."""
+    prefix = os.path.realpath(base_prefix)
+    folder = os.path.dirname(os.path.realpath(executable))
+    inside = os.path.normcase(folder).startswith(os.path.join(os.path.normcase(prefix), ""))
+    return [prefix] if inside or os.path.normcase(folder) == os.path.normcase(prefix) \
+        else [prefix, folder]
+
+
+def _grant_interpreter(argv: list[str], profile: str, folders: Sequence[str]) -> list[str]:
+    """``argv`` with the profile's filesystem table also granting read on ``folders``.
+
+    For the check alone: the interpreter it runs may live under the home directory (pixi,
+    pyenv, uv, a Windows user install), which the profile rightly refuses, and an
+    interpreter that cannot read its own library dies before it tests anything. That
+    failure says nothing about confinement, yet without the grant it would take the
+    confined lane away. A grant
+    cannot make the check pass wrongly: if a folder held the file the check must fail to
+    read, the check would read it and report the leak. A folder whose name holds a quote
+    is left out, since single quotes are the spelling a Windows `.cmd` shim passes intact.
+    """
+    return _with_entries(argv, profile, [f"'{folder}'='read'" for folder in folders
+                                          if "'" not in folder])
+
+
+def _with_entries(argv: list[str], profile: str, entries: Sequence[str]) -> list[str]:
+    """``argv`` with ``entries``, each ``'<path>'='<access>'``, added to the profile's
+    filesystem table."""
+    key = f"permissions.{profile}.filesystem="
+    out = list(argv)
+    for i, part in enumerate(out):
+        if part.startswith(key) and part.rstrip().endswith("}") and entries:
+            body = part.rstrip()[:-1].rstrip()
+            out[i] = body + ("" if body.endswith("{") else ", ") + ", ".join(entries) + "}"
+    return out
+
+
+def macos_denied_problem(directory: Path, platform: str | None = None) -> str | None:
+    """Why a confined Codex cannot read ``directory`` on this platform, or ``None``: on
+    macOS the supervisor denies each of _MACOS_DENIED, which hides every directory under
+    it, so a run directory there leaves the lane nothing it may read."""
+    if (platform or sys.platform) != "darwin":
+        return None
+    real = os.path.realpath(directory)
+    for denied in _MACOS_DENIED:
+        top = os.path.realpath(denied)
+        if real == top or real.startswith(os.path.join(top, "")):
+            return (f"the run directory {directory} lies under {denied}, which a confined "
+                    f"Codex cannot read on macOS")
+    return None
+
+
+def confinement_problem(lane: LaneSpec, *, timeout: float = _CONFINEMENT_TIMEOUT,
+                        platform: str | None = None) -> str | None:
     """Why this platform does not enforce the lane's confined Codex, or ``None``.
 
     Asked of Codex's own sandbox with the lane's profile, before any unit runs: a directory
@@ -1376,7 +1461,7 @@ def confinement_problem(lane: LaneSpec, *, timeout: float = _CONFINEMENT_TIMEOUT
     tree. A Codex whose sandbox cannot start refuses the session too, so this is the early
     answer, not the only wall.
     """
-    base = Path(tempfile.mkdtemp(prefix="rp-confine-"))
+    base = Path(tempfile.mkdtemp(prefix="rp-confine-", dir=_check_parent(platform)))
     try:
         inside_dir = base / "inside"
         inside_dir.mkdir()
@@ -1397,8 +1482,14 @@ def confinement_problem(lane: LaneSpec, *, timeout: float = _CONFINEMENT_TIMEOUT
         # The interpreter itself: a virtual environment's link to it sits under the home
         # directory, which the profile does not let the check read.
         python = os.path.realpath(sys.executable)
+        argv = _grant_interpreter(argv, profile,
+                                  _interpreter_folders(sys.executable, sys.base_prefix))
+        if (platform or sys.platform) == "darwin":
+            argv = _with_entries(argv, profile, [f"'{path}'='none'" for path in _MACOS_DENIED])
+        shared_file, shared_writes = _shared_probe_paths(base)
         argv += ["--", python, "-I", str(script), str(inside_dir / "inside.txt"),
-                 str(base / "outside.txt"), str(inside_dir / "written.txt")]
+                 str(base / "outside.txt"), str(inside_dir / "written.txt"),
+                 shared_file, *shared_writes]
         try:
             done = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True,
                                   timeout=timeout, cwd=str(inside_dir))
@@ -1414,10 +1505,11 @@ def confinement_problem(lane: LaneSpec, *, timeout: float = _CONFINEMENT_TIMEOUT
         if not isinstance(found, dict):
             tail = (err.splitlines() or [f"exit {done.returncode}"])[-1][:300]
             return (f"Codex's sandbox did not run the check (exit {done.returncode}: {tail}); "
-                    f"the check runs {python}, which must sit in the system paths the "
-                    f"profile grants")
-        wrong = [what for what, wanted in (("outside", "blocked"), ("write", "blocked"),
-                                           ("network", "blocked")) if found.get(what) != wanted]
+                    f"the check runs {python}, with read on its installation")
+        asked = [("outside", "blocked"), ("write", "blocked"), ("network", "blocked")]
+        asked += [("shared read", "blocked")] if shared_file else []
+        asked += [("shared write", "blocked")] if shared_writes else []
+        wrong = [what for what, wanted in asked if found.get(what) != wanted]
         if found.get("inside") != token:
             wrong.insert(0, "inside")
         if wrong:
@@ -1425,7 +1517,53 @@ def confinement_problem(lane: LaneSpec, *, timeout: float = _CONFINEMENT_TIMEOUT
                     + ", ".join(f"{what} was {found.get(what)!r}" for what in wrong))
         return None
     finally:
+        for leftover in _SHARED_LEFTOVERS.pop(str(base), ()):
+            with contextlib.suppress(OSError):
+                os.remove(leftover)
         shutil.rmtree(base, ignore_errors=True)
+
+
+# The shared-folder file each check made, removed when that check is over.
+_SHARED_LEFTOVERS: dict[str, list[str]] = {}
+
+
+def _shared_probe_paths(base: Path) -> tuple[str, list[str]]:
+    """A file of this user's in a shared folder, which the check must fail to read, and a
+    new name in each shared folder, where it must fail to write; empty where the platform
+    has no such folder or this user cannot make the file."""
+    if os.name != "posix":
+        return "", []
+    token = secrets.token_hex(6)
+    made = ""
+    for folder in _SHARED_FOLDERS:
+        if not made and os.path.isdir(folder):
+            candidate = os.path.join(folder, f"rp-confine-{token}.txt")
+            with contextlib.suppress(OSError):
+                with open(candidate, "x", encoding="utf-8") as fh:
+                    fh.write(token)
+                made = candidate
+                _SHARED_LEFTOVERS.setdefault(str(base), []).append(candidate)
+    # Names unrelated to the file above, which anyone may list, and not removed afterwards:
+    # the probe deletes what it wrote, and a name somebody else made first is theirs.
+    writes = [os.path.join(folder, f"rp-confine-w-{secrets.token_hex(8)}.txt")
+              for folder in _SHARED_FOLDERS if os.path.isdir(folder)]
+    return made, writes
+
+
+def _check_parent(platform: str | None = None) -> str | None:
+    """Where the check makes its folder: the temporary directory, unless on macOS that lies
+    under a folder the profile denies, which would hide the check's own script. Where the
+    cache folder cannot be made either, the temporary directory stands, and the check then
+    fails and sends the lane to Claude rather than raising."""
+    temp = tempfile.gettempdir()
+    if macos_denied_problem(Path(temp), platform) is None:
+        return None
+    caches = Path.home() / "Library" / "Caches"
+    try:
+        caches.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    return str(caches)
 
 
 def _which_on_path(name: str) -> str | None:
@@ -7528,7 +7666,9 @@ def _dispatch_setup(args: argparse.Namespace) -> tuple[dict[str, LaneSpec], Path
     lanes = resolve_lane_backends(lanes, supervisor)
     preflight_lanes(lanes)
     if untrusted:
-        lanes = confine_or_fall_back(lanes)
+        placed = macos_denied_problem(Path(args.rundir).absolute()) \
+            if getattr(args, "rundir", None) else None
+        lanes = confine_or_fall_back(lanes, **({"probe": lambda lane: placed} if placed else {}))
         refuse_untrusted_commands_the_supervisor_would(lanes, supervisor)
     if args.max_capture_bytes <= 0:
         raise DriverError("--max-capture-bytes must be a positive number of bytes; a cap "

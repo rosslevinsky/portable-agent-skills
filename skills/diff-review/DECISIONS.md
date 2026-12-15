@@ -77,7 +77,15 @@ older sandbox that reads the home directory, and `--trust`, which loads the tree
 config and its MCP servers, which start outside the sandbox. The diff reaches the
 reviewer through `--stdin-file`, since it sits outside the one directory the reviewer may
 read. Where the confinement cannot start, Codex refuses the session, and the skill uses
-the read-only Claude and reports same-model.
+the read-only Claude and reports same-model. That is every Windows run: Codex there
+refuses a profile that restricts reads unless its elevated sandbox runs, and the elevated
+sandbox refuses any profile that does not read the whole disk. On macOS the supervisor
+adds `/tmp`, `/private/tmp`, `/var/tmp` and `/private/var/tmp` with access `'none'` at
+launch, because Seatbelt otherwise lets the session read and write `/tmp` and write
+`/var/tmp`, and it refuses a reviewed directory under one of them, which the entry would
+hide. On every platform it adds `shell_environment_policy.inherit='core'`, because a
+command the reviewer runs otherwise sees the caller's whole environment, secrets included,
+and could copy one into the findings.
 
 **What would change it.** A Codex release that drops permission profiles or adds a way
 out the switches do not close. Either is a change to the allow-list, not to the skill.

@@ -231,7 +231,13 @@ model and limits beside it:
 The other lane may be a **confined Codex**, which gives the run a second model. Codex
 reads through its shell, so the operating system holds it instead: a permission profile
 lets it read the minimal system paths and its working directory, the snapshot or the
-unit's copy, and nothing else, with no write and no network.
+unit's copy, and nothing else, with no write and no network. On macOS the supervisor adds
+`/tmp`, `/private/tmp`, `/var/tmp` and `/private/var/tmp` to the profile with access
+`'none'` at launch, because Seatbelt otherwise lets the session read and write `/tmp` and
+write `/var/tmp`. On every platform it also adds
+`-c shell_environment_policy.inherit='core'`, so a command the session runs sees PATH, HOME
+and the like but none of the caller's other variables, such as an API key or a token. The
+command below is the same on every platform.
 
 ```json
 "read_only": {
@@ -262,10 +268,14 @@ unit's copy, and nothing else, with no write and no network.
 - The payload sits outside the one directory the session may read, so the driver hands
   it over on stdin and fills `⟪prompt⟫` with a line that says so.
 - Before planning, the driver asks Codex's own sandbox to read a file inside a granted
-  directory, and to fail to read one beside it, write, or connect. Where any of that
-  fails, as it does without bubblewrap or user namespaces on Linux, the lane runs the
-  Claude lane's command instead, the driver says why, and `dispatch.json` and the report
-  record it. With no Claude lane, the run stops. Never an unconfined Codex.
+  directory, and to fail to read one beside it, read a file of the user's in `/tmp`,
+  write there or beside it, or connect. The check may read its own interpreter's
+  installation, which can sit under the home directory, and nothing else besides. Where
+  any of that fails, the lane runs the Claude lane's command instead, the driver says
+  why, and `dispatch.json` and the report record it. It fails without bubblewrap or user
+  namespaces on Linux, on Windows always (Codex there cannot hold reads to one
+  directory), and on macOS when the run directory lies under one of the denied folders.
+  With no Claude lane, the run stops. Never an unconfined Codex.
 
 The supervisor holds every launch to one of those shapes, smokes included, and the driver
 asks it about each lane's command before planning, so a wrong one costs nothing. `writers`

@@ -949,7 +949,7 @@ the model that raised it, and rule 3 is kept in form only. Codex's permission pr
 its shell to reading the minimal system paths and one directory, with no write and no
 network, and the operating system enforces it: bubblewrap on Linux, Seatbelt on macOS.
 So Codex can read the tree, and any command it runs can read nothing else, write nothing
-and reach no network. It is still told to run nothing. Four choices follow:
+and reach no network. It is still told to run nothing. Seven choices follow:
 
 - The supervisor admits one spelling: `codex exec` with the user's config and rules
   ignored, approvals never, a profile granting `:minimal` and the launch directory read,
@@ -969,7 +969,31 @@ and reach no network. It is still told to run nothing. Four choices follow:
   lanes says one model.
 - A run that fell back is pinned as such, so a resume whose check now passes is refused
   rather than mixing two models in one lane.
+- On macOS the supervisor adds `/tmp`, `/private/tmp`, `/var/tmp` and `/private/var/tmp`
+  to the profile with access `'none'`. Without them a command under the profile can list
+  `/tmp`, read and change another program's file there, and write `/var/tmp`; with them it
+  can do none of these. The supervisor adds them after it judges the command, so the
+  spelling is the same everywhere: bubblewrap already hides those folders on Linux, an
+  entry there would also hide a reviewed directory under `/tmp`, and Codex on Windows
+  refuses a POSIX path. A denied folder hides what lies under it, so on macOS a reviewed
+  directory there is refused, and a run directory there sends the lane to Claude. The
+  check asks about `/tmp` and `/var/tmp` itself, so a release that reopens them falls back
+  rather than leaks.
+- The supervisor also adds `shell_environment_policy.inherit='core'` on every platform.
+  Without it a command under the profile sees every variable of the caller's environment,
+  one named `*_API_KEY` or `*_TOKEN` included, and can put it in the report; with it, it
+  sees only basic ones such as `PATH` and `HOME`. Codex keeps its own environment, so its sign-in still works.
+- The check's interpreter may read its own installation. Python installed under the home
+  directory, or under `/Library/Frameworks` or `/opt/hostedtoolcache` where the minimal paths do not reach,
+  cannot start inside the profile, and a check that cannot start sends the lane to Claude
+  without testing confinement at all. The grant is the check's
+  alone; a unit runs the profile as written.
+
+On Windows the check always fails, so the lane runs Claude. Codex there refuses a profile
+that restricts reads unless its elevated sandbox runs, and the elevated sandbox refuses
+any profile that does not read the whole disk.
 
 **What would change it.** A Codex release that drops the profile, renames a feature the
 switches name (Codex refuses an unknown one, so the run falls back to Claude), or adds a
-way out the switches do not close. Each is a change to the supervisor's allow-list.
+way out the switches do not close. Each is a change to the supervisor's allow-list. A
+Windows sandbox that can hold reads to one directory would bring the lane to Windows.

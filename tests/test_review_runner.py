@@ -5348,7 +5348,9 @@ class UntrustedModeAdmitsAConfinedCodex(unittest.TestCase):
             _confined_codex_argv()[:-2] + ["-c", "sandbox_mode='read-only'", "--", "x"]))
         self.assertIn("older sandbox", problems)
 
-    def test_the_confined_codex_runs_with_its_argv_unchanged_and_its_task_on_stdin(self):
+    def test_the_confined_codex_runs_with_its_argv_as_launched_and_its_task_on_stdin(self):
+        # As launched: with the core shell environment on every platform, and on macOS the
+        # shared folders denied in the profile.
         with tempfile.TemporaryDirectory() as d:
             where = Path(d)
             tree = where / "tree"
@@ -5364,7 +5366,7 @@ class UntrustedModeAdmitsAConfinedCodex(unittest.TestCase):
                        "--result-mode", "stream-transcript", "--", *argv)
             self.assertEqual(res["status"], "ok", res)
             self.assertEqual(json.loads((where / "codex-argv.json").read_text(
-                encoding="utf-8")), argv[1:])
+                encoding="utf-8")), review_runner.confined_codex_launch_argv(argv)[1:])
             self.assertEqual((where / "codex-stdin.txt").read_text(encoding="utf-8"),
                              "Review src/a.py for defects.\n")
 
@@ -5414,6 +5416,86 @@ class UntrustedModeAdmitsAConfinedCodex(unittest.TestCase):
         refused = _run("--check-untrusted", "--", *_confined_codex_argv()[:-2],
                        "-s", "read-only", "--", "x")
         self.assertEqual(refused["status"], "error")
+
+
+
+class OnMacOSTheConfinedCodexLaunchDeniesTheSharedFolders(unittest.TestCase):
+    """On macOS a confined session can read and write /tmp and write /var/tmp whatever its
+    profile grants, unless the profile denies them. The supervisor adds those folders with no access when it launches a
+    confined Codex on macOS, and on no other platform: bubblewrap already hides them on
+    Linux, and Codex on Windows refuses a POSIX path."""
+
+    TABLE = "permissions.frozen.filesystem={':minimal'='read', '/r/tree'='read'}"
+
+    def test_macos_adds_every_denied_folder_with_no_access(self):
+        argv = ["codex", "exec", "-c", self.TABLE, "-C", "/r/tree", "--", "Review."]
+        launched = review_runner.confined_codex_launch_argv(argv, platform="darwin")
+        denied = ", ".join(f"'{path}'='none'" for path in review_runner.MACOS_DENIED)
+        self.assertEqual(launched[3], self.TABLE[:-1] + ", " + denied + "}")
+        env = list(review_runner.CODEX_SHELL_ENVIRONMENT)
+        self.assertEqual(launched[:3] + launched[4:], argv[:3] + argv[4:6] + env + argv[6:])
+        for path in ("/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"):
+            self.assertIn(path, review_runner.MACOS_DENIED)
+
+    def test_the_long_config_spelling_is_extended_too(self):
+        argv = ["codex", "exec", "--config=" + self.TABLE]
+        launched = review_runner.confined_codex_launch_argv(argv, platform="darwin")
+        self.assertTrue(launched[2].startswith("--config=" + self.TABLE[:-1] + ", '/tmp'='none'"))
+
+    def test_the_prompt_is_never_rewritten(self):
+        argv = ["codex", "exec", "-c", self.TABLE, "--", self.TABLE]
+        launched = review_runner.confined_codex_launch_argv(argv, platform="darwin")
+        self.assertEqual(launched[-1], self.TABLE)
+        self.assertNotEqual(launched[3], self.TABLE)
+
+    def test_other_platforms_add_only_the_core_environment(self):
+        argv = _confined_codex_argv()
+        cut = argv.index("--")
+        for platform in ("linux", "win32"):
+            with self.subTest(platform):
+                self.assertEqual(review_runner.confined_codex_launch_argv(argv, platform=platform),
+                                 argv[:cut] + list(review_runner.CODEX_SHELL_ENVIRONMENT)
+                                 + argv[cut:])
+
+    def test_every_platform_gives_the_shell_the_core_environment_alone(self):
+        # Without the core policy a confined session's shell inherits every variable of the
+        # supervisor's environment, secrets included; the caller cannot set it, so the launch
+        # must.
+        self.assertEqual(review_runner.CODEX_SHELL_ENVIRONMENT,
+                         ("-c", "shell_environment_policy.inherit='core'"))
+        for platform in ("darwin", "linux", "win32"):
+            with self.subTest(platform):
+                launched = review_runner.confined_codex_launch_argv(_confined_codex_argv(),
+                                                                    platform=platform)
+                at = launched.index("shell_environment_policy.inherit='core'")
+                self.assertEqual(launched[at - 1], "-c")
+                self.assertLess(at, launched.index("--"))
+        self.assertTrue(any("not a setting" in problem for problem in
+                            review_runner.untrusted_codex_problems(
+                                _confined_codex_argv()[:-2] + list(
+                                    review_runner.CODEX_SHELL_ENVIRONMENT)
+                                + _confined_codex_argv()[-2:])),
+                        "a caller's own shell environment setting was admitted")
+
+    def test_the_command_a_caller_writes_is_judged_the_same_everywhere(self):
+        # The entries are the supervisor's to add: a caller's command carries none, on macOS
+        # as anywhere else, and passes.
+        argv = _confined_codex_argv()
+        for platform in ("darwin", "linux"):
+            with self.subTest(platform):
+                self.assertEqual(review_runner.untrusted_codex_problems(argv, platform=platform),
+                                 [])
+
+    # POSIX paths: on Windows `/tmp/...` has no drive, and Python 3.13 reads it as relative.
+    @unittest.skipUnless(os.name == "posix", "the denied folders are POSIX paths")
+    def test_on_macos_a_directory_under_a_denied_folder_is_refused(self):
+        for tree in ("/tmp/review/tree", "/private/var/tmp/tree"):
+            with self.subTest(tree):
+                problems = review_runner.untrusted_codex_problems(
+                    _confined_codex_argv(frozen=tree), platform="darwin")
+                self.assertTrue(any("macOS" in problem for problem in problems), problems)
+                self.assertEqual(review_runner.untrusted_codex_problems(
+                    _confined_codex_argv(frozen=tree), platform="linux"), [])
 
 
 if __name__ == "__main__":
