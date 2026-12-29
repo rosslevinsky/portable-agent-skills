@@ -529,16 +529,20 @@ class VerifierSchemaContract(unittest.TestCase):
         review = _load(REVIEW_SCHEMA)["properties"]["findings"]["items"]["properties"]
         self.assertEqual(revision["type"], ["object", "null"])
         self.assertIs(revision["additionalProperties"], False)
-        self.assertEqual(set(revision["properties"]), {"severity", "rationale"})
-        self.assertEqual(set(revision["required"]), {"severity", "rationale"})
+        self.assertEqual(set(revision["properties"]), {"severity", "rationale", "reason"})
+        self.assertEqual(set(revision["required"]), {"severity", "rationale", "reason"})
         self.assertEqual(revision["properties"]["severity"]["enum"], review["severity"]["enum"])
+        self.assertEqual(revision["properties"]["reason"]["enum"],
+                         ["ordinary use", "outside attacker", "unusual setup", "odd timing",
+                          "does not apply"])
 
     def test_a_real_result_validates_in_every_status(self):
         document = _load(VERIFIER_SCHEMA)
         self.assertEqual(_validate({"verdicts": [], "summary": "nothing to verify"}, document), [])
         reproduced = {**self.VERDICT, "status": "reproduced", "evidence": self.EVIDENCE}
         refuted = {**self.VERDICT, "candidate": "cand-002", "status": "refuted", "evidence": self.EVIDENCE,
-                   "revision": {"severity": "nit", "rationale": "The branch is unreachable."},
+                   "revision": {"severity": "nit", "rationale": "The branch is unreachable.",
+                                "reason": "does not apply"},
                    "test_first": None}
         unresolved = {**self.VERDICT, "candidate": "cand-003", "status": "unresolved",
                       "test_first": None, "unresolved_reason": "needs_a_run"}

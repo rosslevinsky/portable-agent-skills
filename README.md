@@ -176,6 +176,13 @@ runs in either direction (Claude-driven or Codex-driven):
   reviewer reads the same diff; only the strength of the second opinion varies with what the
   host offers.
 
+**A second review of the same change can check the first one's findings.** When the agent
+asking for it has the earlier findings, it gives the reviewer each one and what became of it:
+fixed, still open, or declined or deferred with the reason. The reviewer still reads the whole
+change, checks that each fix holds, and raises a declined finding again only with new evidence.
+`/plan-run` does this when it reviews a phase again. In a new conversation, paste in the
+earlier findings yourself.
+
 For code you did not write, pass `--untrusted`. The reviewer can then only read the change,
 in the same way as an untrusted `/review-panel` run, and nothing from the reviewed tree runs.
 A Codex reviewer runs in the sandbox described in the `/review-panel` section below. Where
@@ -212,6 +219,11 @@ report says which of the two it was, and labels a run that only searched the sou
 search, not as a run of your code. When its two lanes run
 different models — both runtimes, or one runtime running two models — the agent that checks a
 finding runs on the other model.
+
+**The agent that confirms a finding is asked who would meet the failure**: an ordinary user, an
+outside attacker, only someone with an unusual setup, only a run with unusual timing, or
+nobody. It is told to set the severity from that answer, so that a failure ordinary use reaches
+is not rated minor. `findings.json` in the run folder keeps the reason it gives.
 
 One round asks a different question: **which shapes of input none of your tests construct**.
 What it finds is reported as a test to write rather than as a defect, because a missing test
@@ -266,12 +278,13 @@ else's code, and an agent started in its checkout can run hooks or load settings
 change carries. So by default the review runs in untrusted mode. Claude agents can only read
 and search files. They load no settings file and no connectors, and every hook is off, except
 what your organization's managed settings impose, which no option can remove. Codex
-runs in its own sandbox, which lets it read only the copy it is given, with no writes and no
-network. The commands it runs inherit only basic environment variables such as `PATH` and
+runs in its own sandbox, which lets it read only the copy it is given, basic system files and,
+on Linux, Codex's own program file, with no writes and no network. The commands it runs inherit only basic environment variables such as `PATH` and
 `HOME`, not the API keys and tokens in your shell. On macOS the sandbox also denies `/tmp`
 and `/var/tmp`, which Codex's own rules would leave open, so keep the run folder outside
-them. If this machine cannot hold Codex to its sandbox, Claude takes its place where a
-Claude lane is configured, and the report says so; with no Claude lane, the run stops.
+them. If this machine cannot hold Codex to its sandbox, the run stops before it starts and
+says why. Pass `--accept-one-model`, then and on every resume, to let Claude take its place
+where a Claude lane is configured; the report then says so.
 Codex cannot be held on Windows, on Linux without bubblewrap or user namespaces, or on
 macOS with the run folder under `/tmp` or `/var/tmp`. To review your own branch outside untrusted mode, pass `pr-job --trusted`. That changes
 only this setting: the speed settings above stay as they are. You can also run any review in
@@ -280,6 +293,12 @@ untrusted mode with `--untrusted`.
 The review has two groups of agents, called lanes, and each lane runs four agents at a time by
 default, so up to eight run at once. Lower the number per lane (`slots`) if your account's
 rate limit is tight.
+
+A finished run prints how many tokens its agents used, by kind of agent and by lane, and the
+driver's `status` command prints the totals so far. Agents still running are not in them, and
+agents that reported no count are counted separately. The short checks that each lane can
+launch are left out too. Cost is shown only where the agent's command-line tool reports one,
+which Codex does not, and never for an agent on a backend.
 
 It never edits your tree. It needs Python 3.10+ for its bundled engine and the `diff-review`
 skill installed beside it. It is not a cheap run: two readers per area, plus a check for every

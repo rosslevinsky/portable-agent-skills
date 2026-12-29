@@ -441,10 +441,11 @@ skill below, including Step 4.
   single-pass mode**, or the manual equivalent above. If the fix changes production code,
   re-run the **scoped** test(s): Satisfy ran before it.
 - **Independent review** — run the `diff-review` skill over the phase's diff as a **separate
-  fresh reviewer**, which never sees the author's reasoning and never re-runs suites the
-  author already ran green. Where no independent reviewer can be reached at all, do the
-  equivalent yourself in a deliberate context reset: re-read the diff with fresh eyes,
-  ignoring the implementation rationale, and address correctness findings. How independent
+  fresh reviewer**, which never sees the author's reasoning, beyond the earlier findings a
+  re-review is given, and never re-runs suites the author already ran green. Where no
+  independent reviewer can be reached at all, do the equivalent yourself in a deliberate
+  context reset: re-read the diff with fresh eyes, ignoring the implementation rationale,
+  and address correctness findings. How independent
   that reviewer is, how it is bounded, what it does when the rung-1 reviewer stalls, and what
   each severity means are `diff-review`'s to decide — do not re-derive them here. The one
   thing decided *here* is the starting rung: with `--no-cross-review` in effect (Step 1),
@@ -476,8 +477,10 @@ finding, the tests for the surface it touches, and `web-verify` if the fix chang
 UI, never a re-run of the phase. If the phase was delegated, **re-dispatch the worker** for
 that pass; that is why the findings go in the
 document rather than into a message, since the document is what a fresh worker reads. Then
-re-review. Each round **replaces** the previous block; delete the block once a re-review is
-clean, so a later round cannot reprocess stale findings.
+re-review, giving `diff-review` the first review's findings, each with what became of it:
+fixed, still open, or declined or deferred with the reason. Each round **replaces** the
+previous block; delete the block once a re-review is clean, so a later round cannot
+reprocess stale findings.
 
 **Cap the loop at 2 review passes**, then adjudicate what is still open yourself: **fix** it
 (re-running the scoped test(s), plus `web-verify` when rendered UI changed), or **refute it

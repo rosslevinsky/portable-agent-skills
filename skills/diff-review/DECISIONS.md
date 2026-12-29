@@ -85,7 +85,11 @@ launch, because Seatbelt otherwise lets the session read and write `/tmp` and wr
 `/var/tmp`, and it refuses a reviewed directory under one of them, which the entry would
 hide. On every platform it adds `shell_environment_policy.inherit='core'`, because a
 command the reviewer runs otherwise sees the caller's whole environment, secrets included,
-and could copy one into the findings.
+and could copy one into the findings. On Linux it grants read on Codex's own program file,
+because the sandbox starts that program again inside the profile, and an install under the
+home directory is hidden there. It grants the file and not its package folder, since the
+file is enough and a folder would have to be proved to hold nothing else. It finds the file
+from the program it launches, so a second path in the caller's command is still refused.
 
 **What would change it.** A Codex release that drops permission profiles or adds a way
 out the switches do not close. Either is a change to the allow-list, not to the skill.

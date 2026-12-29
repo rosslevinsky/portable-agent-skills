@@ -165,7 +165,10 @@ and neither is optional here:
 
 - `--status-detail` puts the terminal event's own error text on the status line. Without it
   a quota refusal arrives as *the reviewer exited 1*, and every pending unit spends its
-  allowance against an account that is already refusing.
+  allowance against an account that is already refusing. It also adds the tokens and cost the
+  worker's CLI reported, which `status` totals. Codex reports no cost, and a lane on a
+  backend shows none, because the CLI would price it as its own provider's. Under
+  `external-file` neither is read, and the totals say those attempts reported nothing.
 - `--max-capture-bytes` bounds each retained representation separately. Without it one
   worker's runaway output is held whole in the supervisor's memory, four hundred times over.
   Over the cap, assistant text is dropped **from the front** with the marker prepended, so a
@@ -237,7 +240,10 @@ unit's copy, and nothing else, with no write and no network. On macOS the superv
 write `/var/tmp`. On every platform it also adds
 `-c shell_environment_policy.inherit='core'`, so a command the session runs sees PATH, HOME
 and the like but none of the caller's other variables, such as an API key or a token. The
-command below is the same on every platform.
+command below is the same on every platform. On Linux it adds read on one more file,
+Codex's own program, which the sandbox starts again inside the profile and which an nvm or
+npm install puts under the home directory. The supervisor finds that file from the program
+it launches; the adapter cannot name it, and nothing beside it is opened.
 
 ```json
 "read_only": {
@@ -255,7 +261,7 @@ command below is the same on every platform.
               "--disable", "view_image",
               "--output-schema", "⟪schema⟫", "--skip-git-repo-check", "-C", "⟪cwd⟫",
               "--", "⟪prompt⟫"],
-  "permission": "reads its working directory only, held there by Codex's sandbox",
+  "permission": "reads only its working directory, system files and, on Linux, its own program, held there by Codex's sandbox",
   "result_mode": "stream-transcript"
 }
 ```
@@ -271,10 +277,15 @@ command below is the same on every platform.
   directory, and to fail to read one beside it, read a file of the user's in `/tmp`,
   write there or beside it, or connect. The check may read its own interpreter's
   installation, which can sit under the home directory, and nothing else besides. Where
-  any of that fails, the lane runs the Claude lane's command instead, the driver says
-  why, and `dispatch.json` and the report record it. It fails without bubblewrap or user
+  any of that fails, the run stops before planning and says why. With
+  `--accept-one-model`, on this command and every resume, the lane runs the Claude lane's
+  command instead, the preview ends by saying so, and `dispatch.json` and the report
+  record it. The check fails without bubblewrap or user
   namespaces on Linux, on Windows always (Codex there cannot hold reads to one
   directory), and on macOS when the run directory lies under one of the denied folders.
+  It also fails on Linux where Codex sits under the home directory behind a wrapper the
+  supervisor does not follow, such as a version manager's shim: the message then gives
+  the absolute path to put in place of `codex` in the lane's command.
   With no Claude lane, the run stops. Never an unconfined Codex.
 
 The supervisor holds every launch to one of those shapes, smokes included, and the driver
@@ -289,6 +300,9 @@ their `model` values differ, and the rung says which.
 
 `review_panel_run.py status <rundir>` prints what the run directory says, writes nothing,
 and takes no lock — so it answers while a run is going, which is when an operator wants it.
+Its token totals cover every unit's ended attempts, failed and retried ones included, and
+say how many reported nothing. They leave out the launch checks before a run and any attempt
+a stage's `--redo` discarded. If no ended attempt recorded a count, `status` says so.
 
 An attempt whose outcome **cannot be proven** — no complete status record past its own
 deadline and grace, or a claim with no spawn record — quarantines its unit. It is never

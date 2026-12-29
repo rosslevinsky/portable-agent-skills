@@ -31,12 +31,12 @@ argparse path. The status is ``ok`` | ``idle_timeout`` | ``deadline`` | ``error`
 ``reason`` on every non-``ok``, and exit 0 only on a clean review.
 
 **Two flags are opt-in, and that is the whole of their contract.** ``--status-detail`` adds
-``terminal_detail`` and ``terminal_detail_source`` to the status line, and
+``terminal_detail``, ``terminal_detail_source`` and ``usage`` to the status line, and
 ``--max-capture-bytes`` bounds what is retained;
 a caller that passes neither sees exactly the bytes it has always seen, key for key. They
 are opt-in rather than always-on because adding a field to the status line is a change
-every existing caller would have to absorb, and the reason for wanting them — telling a
-provider outage apart from a bad answer — belongs to one caller.
+every existing caller would have to absorb, and the reasons for wanting them — telling a
+provider outage apart from a bad answer, totalling what a run used — belong to one caller.
 
 **A backend chooses the agent's model.** ``--backend NAME`` reads a named entry from the
 user's backends file — which model, the harness it is written for, provider arguments and
@@ -59,6 +59,7 @@ import json
 import math
 import ntpath
 import os
+import platform as host_platform
 import re
 import shutil
 import signal
@@ -915,6 +916,41 @@ def _terminal_detail(event, limit=TERMINAL_DETAIL_MAX_BYTES):
     return _terminal_detail_parts(event, limit)[0]
 
 
+def _token_count(value):
+    """``value`` where it is a usable token count, else ``None``."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _usage(event, priced=True):
+    """The tokens and cost the terminal event reports, or ``None`` where it reports none.
+
+    ``input_tokens`` is every input token, cached or not, on both runtimes. They count it
+    differently: Codex's own figure already includes the cached tokens, while Claude lists
+    uncached, cache-read and cache-written tokens as three separate figures.
+
+    ``cost_usd`` is the CLI's own figure, and ``None`` where it gives none, as Codex does.
+    ``priced`` is false for an agent on a backend: the CLI prices tokens as its own
+    provider's, which is not who billed them.
+    """
+    usage = event.get("usage") if isinstance(event, dict) else None
+    if not isinstance(usage, dict):
+        return None
+    total, output = _token_count(usage.get("input_tokens")), _token_count(usage.get("output_tokens"))
+    if total is None or output is None:
+        return None
+    if event.get("type") == "result":  # Claude
+        cached = _token_count(usage.get("cache_read_input_tokens")) or 0
+        total += cached + (_token_count(usage.get("cache_creation_input_tokens")) or 0)
+    else:  # Codex
+        cached = _token_count(usage.get("cached_input_tokens")) or 0
+    cost = event.get("total_cost_usd") if priced else None
+    if isinstance(cost, bool) or not isinstance(cost, (int, float)) \
+            or not 0 <= cost < float("inf"):
+        cost = None
+    return {"input_tokens": total, "cached_input_tokens": cached, "output_tokens": output,
+            "cost_usd": cost}
+
+
 def _noticed(text, state):
     """``text`` with the truncation notice in front of it where anything was dropped.
 
@@ -1535,15 +1571,87 @@ def _macos_denied_problem(readable, platform=None):
 CODEX_SHELL_ENVIRONMENT = ("-c", "shell_environment_policy.inherit='core'")
 
 
+def _is_elf(path):
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def codex_program_file(exe):
+    """The native Linux program that ``exe``, a resolved Codex, runs as, or ``None``.
+
+    ``exe`` is that program itself, or npm's launcher script, whose own search is repeated
+    here: Node looks for the platform's package in each ``node_modules`` from the launcher
+    upward, and then the launcher tries ``vendor`` in its own package. Any other wrapper is
+    not followed.
+    """
+    real = os.path.realpath(exe)
+    if _is_elf(real):
+        return real
+    root = os.path.dirname(os.path.dirname(real))
+    if os.path.basename(real) != "codex.js":
+        return None
+    try:
+        with open(os.path.join(root, "package.json"), encoding="utf-8") as fh:
+            if json.load(fh).get("name") != "@openai/codex":
+                return None
+    except (OSError, ValueError, AttributeError):
+        return None
+    machine = {"amd64": "x86_64", "arm64": "aarch64"}.get(
+        host_platform.machine().lower(), host_platform.machine().lower())
+    package = {"x86_64": "codex-linux-x64", "aarch64": "codex-linux-arm64"}.get(machine)
+    if package is None:
+        return None
+    vendor, folder = os.path.join(root, "vendor"), root
+    while True:
+        found = os.path.join(folder, "node_modules", "@openai", package)
+        if os.path.isfile(os.path.join(found, "package.json")):
+            vendor = os.path.join(found, "vendor")
+            break
+        if os.path.dirname(folder) == folder:
+            break
+        folder = os.path.dirname(folder)
+    program = os.path.realpath(
+        os.path.join(vendor, f"{machine}-unknown-linux-musl", "bin", "codex"))
+    return program if _is_elf(program) else None
+
+
+def confined_codex_grant(exe, platform=None):
+    """The one file, besides the reviewed directory, that a confined ``exe`` must be let
+    read, or ``None``.
+
+    On Linux Codex's sandbox starts Codex's own program again inside the profile. Installed
+    under the home directory, as nvm and npm put it, that program is hidden by the profile
+    and no command can run. **One file, never its folder**: the program is all the sandbox
+    needs, and a folder could hold something of the user's. It is found from the program
+    being launched, so neither the caller nor the reviewed tree names it. A path that cannot
+    be spelled in a single-quoted TOML string, or that reads as a pattern, is not granted;
+    the sandbox then refuses to start, which fails closed."""
+    if not (platform or sys.platform).startswith("linux"):
+        return None
+    program = codex_program_file(exe)
+    if program is None or "'" in program or not program.isprintable() \
+            or set(program) & _GLOB_CHARACTERS:
+        return None
+    return program
+
+
 def confined_codex_launch_argv(cmd, platform=None):
     """``cmd``, an admitted confined Codex, as it launches: its shell commands get the
-    core environment alone, and on macOS its profile's filesystem table also gives each of
-    MACOS_DENIED no access."""
+    core environment alone. Its profile's filesystem table also gives each of MACOS_DENIED
+    no access on macOS, and on Linux grants read on Codex's own program file."""
     out = list(cmd)
     # Options only: what follows `--` is the prompt, which may hold any text.
     end = out.index("--") if "--" in out else len(out)
+    entries = []
     if (platform or sys.platform) == "darwin":
         entries = [f"'{path}'='none'" for path in MACOS_DENIED]
+    program = confined_codex_grant(cmd[0], platform)
+    if program is not None:
+        entries.append(f"'{program}'='read'")
+    if entries:
         for i, part in enumerate(out[:end]):
             head, sep, value = (part.partition("=") if part.startswith("--config=")
                                 else ("", "", part))
@@ -1817,6 +1925,15 @@ def untrusted_batch_problems(cmd):
             for n, part in enumerate(cmd[1:], 1) if set(part) & _BATCH_SPECIALS]
 
 
+def _confined_codex_grant_command(argv):
+    """`--confined-grant <program>`: print the file a confined launch of this resolved
+    Codex is also let read, or null, and launch nothing. An engine that checks the
+    confinement first asks here, so its check and the launch grant the same file."""
+    if len(argv) != 2 or not os.path.isabs(argv[1]):
+        return _emit("error", reason="--confined-grant takes one absolute path")
+    return _emit("ok", grant=confined_codex_grant(argv[1]))
+
+
 def _check_untrusted_command(argv):
     """`--check-untrusted -- <argv>`: judge an argv as `--untrusted` would and launch
     nothing, so an engine can refuse a command before it plans a run around it."""
@@ -1958,8 +2075,6 @@ def _preflight(args, backend=None):
                             "through --untrusted-read and --add-dir")
         if problems:
             raise _Refused("untrusted mode refuses this command: " + "; ".join(problems))
-        if _program_name(cmd[0]) == UNTRUSTED_CODEX_PROGRAM:
-            cmd = confined_codex_launch_argv(cmd)
     if getattr(args, "stdin_file", None) and not os.path.isfile(args.stdin_file):
         raise _Refused(f"--stdin-file {args.stdin_file} is not a file")
 
@@ -2002,7 +2117,12 @@ def _preflight(args, backend=None):
     # ABSOLUTE, so the child execs the exact file that was just checked. Without this a
     # relative PATH entry leaves `Popen` to redo the resolution under whatever directory it
     # runs in. The check and the exec have to name one file, on both platforms.
+    confined = (getattr(args, "untrusted", False)
+                and _program_name(cmd[0]) == UNTRUSTED_CODEX_PROGRAM)
     cmd[0] = os.path.abspath(exe)
+    if confined:
+        # Only now, since what it adds depends on which installed Codex this is.
+        cmd = confined_codex_launch_argv(cmd)
     if getattr(args, "untrusted", False):
         problems = untrusted_batch_problems(cmd)
         if problems:
@@ -2979,6 +3099,7 @@ def _supervise(args, cmd, child_env, verdict_unavailable, launch_dir):
             if args.max_capture_bytes else TERMINAL_DETAIL_MAX_BYTES)
         extra["terminal_detail"] = detail
         extra["terminal_detail_source"] = source
+        extra["usage"] = _usage(event, priced=not args.backend)
     if args.max_capture_bytes:
         # Whether anything was dropped, said in the status line rather than left for the
         # caller to find by reading the transcript for a marker. A caller deciding what a
@@ -3052,6 +3173,8 @@ def main(argv=None):
         return _resolve_backend_command(head)
     if head[:1] == ["--check-untrusted"]:
         return _check_untrusted_command(argv)
+    if head[:1] == ["--confined-grant"]:
+        return _confined_codex_grant_command(argv)
     ap = argparse.ArgumentParser(
         description="Supervise one cross-model review.",
         epilog="Alone, --resolve-backend NAME prints the named backend's fields as "
@@ -3092,7 +3215,9 @@ def main(argv=None):
                          "message, then the event type alone — bounded, and null where the "
                          "failure explained itself nowhere. terminal_detail_source is added "
                          "beside it, naming which of those three answered, so an event name "
-                         "is not read as an explanation. Opt-in: without it the status line "
+                         "is not read as an explanation. usage is added too: the tokens and "
+                         "cost the terminal event reports, null where it reports none. "
+                         "Opt-in: without it the status line "
                          "is exactly what it has always been")
     ap.add_argument("--max-capture-bytes", type=int, default=None,
                     help="cap each retained representation separately: any one output "
@@ -3130,7 +3255,8 @@ def main(argv=None):
                          "--cwd, and the prompt as the one argument after --, which this "
                          "supervisor starts in an empty directory of its own; or a codex "
                          "exec confined "
-                         "by a permission profile to reading --cwd, with no network, no "
+                         "by a permission profile to reading --cwd, system files "
+                         "and, on Linux, its own program, with no network, no "
                          "user config or rules and every outward feature off. For code "
                          "nobody should run")
     ap.add_argument("--untrusted-read", action="append", metavar="DIR",

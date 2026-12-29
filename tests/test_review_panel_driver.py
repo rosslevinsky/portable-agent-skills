@@ -22,6 +22,7 @@ import hashlib
 import io
 import json
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -1683,6 +1684,49 @@ class StatusOpensWithASummary(_Case):
         self.assertIn("estimate", flat)
         # The summary opens the report: it comes before the first per-unit line.
         self.assertLess(report.index("reader A:"), report.index("  r1 [reader/A]"))
+
+    def spent(self, unit, index, usage, status="ok"):
+        record = {"status": status}
+        if usage is not None:
+            record["usage"] = dict(zip(("input_tokens", "cached_input_tokens",
+                                        "output_tokens", "cost_usd"), usage))
+        self.attempt(unit, index, status=json.dumps(record))
+
+    def test_tokens_are_totalled_over_every_ended_attempt(self):
+        """A failed attempt was paid for, one still running has no figure yet, and one that
+        reported nothing is counted apart rather than as zero."""
+        self.listing([("r1", "reader", "A"), ("r2", "reader", "A"), ("r3", "reader", "B"),
+                      ("v1", "verifier", "B")])
+        self.spent("r1", 0, (1000, 600, 50, 0.25), status="error")
+        self.spent("r1", 1, (2000, 1500, 70, 0.5))
+        self.spent("r2", 0, None, status="deadline")
+        self.spent("r3", 0, (4000, 3000, 90, None))
+        self.attempt("v1", 0)
+        flat = self.text()
+        self.assertIn("reader A: 3,000 in (2,100 of them cached), 120 out, 2 attempt(s), "
+                      "$0.75; 1 more reported nothing", flat)
+        self.assertIn("reader B: 4,000 in (3,000 of them cached), 90 out, 1 attempt(s), "
+                      "no cost reported", flat)
+        self.assertIn("total: 7,000 in (5,100 of them cached), 210 out, 3 attempt(s), "
+                      "$0.75 for 2 of them; 1 more reported nothing", flat)
+        self.assertNotIn("verifier B: not reported", flat)
+
+    def test_a_run_whose_supervisor_kept_no_count_says_so(self):
+        self.listing([("r1", "reader", "A")])
+        self.spent("r1", 0, None)
+        flat = self.text()
+        self.assertIn("tokens used: not reported by any of 1 attempt(s)", flat)
+        self.assertNotIn("0 in", flat)
+
+    def test_a_finished_run_says_its_tokens_before_the_line_naming_the_report(self):
+        self.listing([("r1", "reader", "A")], stage=driver.REPORTED_STAGE)
+        self.spent("r1", 0, (1000, 600, 50, 0.25))
+        run = self.run_object()
+        self.assertEqual(run._run_rounds(), driver.EXIT_OK)
+        said = run.out.getvalue().splitlines()
+        self.assertTrue(said[-1].startswith("reported: "), said)
+        self.assertIn("  total: 1,000 in (600 of them cached), 50 out, 1 attempt(s), $0.25",
+                      said)
 
     def test_no_verifier_landed_gives_no_estimate(self):
         self.listing([("v1", "verifier", "A"), ("v2", "verifier", "B")])
@@ -7542,6 +7586,14 @@ if argv[0] == "sandbox":
     if mode == "fail":
         sys.stderr.write("bwrap: Creating new namespace failed\n")
         sys.exit(1)
+    # Codex installed where the profile hides it: its sandbox starts Codex's own program
+    # again inside, which works only where the profile grants that file.
+    own = here / "own-program.txt"
+    if own.exists():
+        name = own.read_text(encoding="utf-8")
+        if not any(f"'{name}'='read'" in part for part in argv):
+            sys.stderr.write(f"bwrap: execvp {name}: No such file or directory\n")
+            sys.exit(1)
     if mode == "leak":
         sys.exit(subprocess.run(command, stdin=subprocess.DEVNULL).returncode)
     directory = argv[argv.index("-C") + 1]
@@ -7758,9 +7810,21 @@ class AConfinedCodexThatCannotBeEnforcedFallsBackToClaude(_Untrusted):
                 (self.tmp / "sandbox-mode.txt").write_text(mode, encoding="utf-8")
                 if self.rundir.exists():
                     _discard(self.rundir)
-                proc = self.drive("--untrusted")
+                stopped = self.drive("--untrusted", expect=None)
+                self.assertNotEqual(stopped.returncode, 0)
+                self.assertIn("would lose its second model", stopped.stderr)
+                self.assertIn(said, stopped.stderr)
+                self.assertIn("--accept-one-model", stopped.stderr)
+                self.assertFalse(self.rundir.exists(), "a refused run was planned")
+                proc = self.drive("--untrusted", "--accept-one-model")
                 self.assertIn("lane B: the confined Codex cannot be enforced here", proc.stdout)
                 self.assertIn(said, proc.stdout)
+                self.assertIn("WARNING: lane B: the confined Codex cannot be enforced here",
+                              "\n".join(proc.stdout.strip().splitlines()[-2:]))
+                again = self.drive("--untrusted", expect=None)
+                self.assertNotEqual(again.returncode, 0, "a resume needs the flag too")
+                self.assertIn("would lose its second model", again.stderr)
+                self.drive("--untrusted", "--accept-one-model")
                 log = (self.rundir / "dispatch" / "progress.log").read_text(encoding="utf-8")
                 self.assertIn("lane B: the confined Codex cannot be enforced here", log)
                 pin = json.loads((self.rundir / "adapter-pin.json").read_text(
@@ -7834,6 +7898,50 @@ class TheConfinementCheckTestsWhatTheSandboxMustBlock(unittest.TestCase):
         for folder in driver._interpreter_folders(sys.executable, sys.base_prefix):
             if "'" not in folder:
                 self.assertIn(f"'{folder}'='read'", self.table())
+
+    def npm_install(self, launcher="codex.js"):
+        """Codex as npm installs it, under a fake home: a link on PATH, the launcher, and the
+        platform's package holding the program the sandbox starts again."""
+        machine = {"amd64": "x86_64", "arm64": "aarch64"}.get(
+            platform.machine().lower(), platform.machine().lower())
+        root = self.tmp / "home" / ".nvm" / "lib" / "node_modules" / "@openai" / "codex"
+        package = root / "node_modules" / "@openai" / (
+            "codex-linux-" + {"x86_64": "x64", "aarch64": "arm64"}.get(machine, machine))
+        native = package / "vendor" / f"{machine}-unknown-linux-musl" / "bin" / "codex"
+        for folder in (root / "bin", native.parent, self.tmp / "home" / "bin"):
+            folder.mkdir(parents=True)
+        (root / "package.json").write_text('{"name": "@openai/codex"}', encoding="utf-8")
+        (package / "package.json").write_text("{}", encoding="utf-8")
+        native.write_bytes(b"\x7fELF")
+        script = root / "bin" / launcher
+        script.write_text(self.program.read_text(encoding="utf-8"), encoding="utf-8")
+        script.chmod(0o755)
+        self.program = self.tmp / "home" / "bin" / "codex"
+        self.program.symlink_to(script)
+        native = os.path.realpath(native)
+        (self.tmp / "own-program.txt").write_text(native, encoding="utf-8")
+        return native
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and platform.machine().lower() in
+                         ("x86_64", "amd64", "aarch64", "arm64"), "Codex's Linux packages")
+    def test_a_codex_under_the_home_folder_keeps_its_lane(self):
+        native = self.npm_install()
+        self.assertIsNone(driver.confinement_problem(self.lane()))
+        granted = set(re.findall(r"'([^']+)'='read'", self.table()))
+        expected = {":minimal", native, *driver._interpreter_folders(
+            sys.executable, sys.base_prefix)}
+        # One more: the check's own directory. Nothing else of the home folder.
+        self.assertEqual(len(granted - expected), 1, granted)
+        self.assertEqual(Path((granted - expected).pop()).name, "inside")
+        self.assertLessEqual(expected, granted)
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and platform.machine().lower() in
+                         ("x86_64", "amd64", "aarch64", "arm64"), "Codex's Linux packages")
+    def test_a_hidden_codex_behind_an_unknown_wrapper_says_the_cause_and_the_fix(self):
+        native = self.npm_install(launcher="wrapper.sh")
+        problem = driver.confinement_problem(self.lane())
+        self.assertIn("under your home folder", problem)
+        self.assertIn(f"read_only command with {native}", problem)
 
     def test_on_macos_the_check_denies_what_the_supervisor_denies(self):
         self.assertEqual(driver._MACOS_DENIED, review_runner.MACOS_DENIED)
@@ -9828,6 +9936,15 @@ class PrJobTest(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             self.assertEqual(driver._command_pr_job(args), driver.EXIT_OK)
         self.assertIn("runs only with run --untrusted", out.getvalue())
+
+    def test_execution_without_trusted_is_refused_before_a_job_is_written(self):
+        """An untrusted job runs no code, so --execution alone would quietly do nothing."""
+        args = driver.build_parser().parse_args(
+            ["pr-job", "--root", str(self.root), "--base", self.base, "--head", self.head,
+             "--out", str(self.out), "--execution"])
+        with self.assertRaisesRegex(driver.DriverError, "--execution needs --trusted"):
+            driver._command_pr_job(args)
+        self.assertFalse(self.out.exists())
 
     def test_each_fast_default_has_a_way_back(self):
         driver.write_pr_job(self.root, self.base, self.head, self.out, assign_callers=True,

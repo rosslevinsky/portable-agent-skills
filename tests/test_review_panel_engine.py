@@ -5042,7 +5042,7 @@ class RouteWritesTheRunDirectory(_RouteCase):
                          "disposable copy", "never confirmed by reading", "unresolved",
                          "reproduced", "confirmed_by_reading", "refuted",
                          "argv", "working directory", "exit status",
-                         "rationale", "revise"):
+                         "rationale", "revision", "reason", "ordinary use", "does not apply"):
             with self.subTest(fragment=fragment):
                 self.assertIn(fragment, lower)
         self.assertRegex(brief, r"\d+\s*(KiB|lines)", "the output bound is not stated as a number")
@@ -5213,6 +5213,20 @@ class VerdictsAreAcceptedByRule(unittest.TestCase):
         verdicts = self.parse([self.verdict("cand-001", revision={"severity": "minor", "rationale": "Only the CLI path."}),
                                self.verdict("cand-002", "unresolved")])
         self.assertEqual(verdicts[0].revision, {"severity": "minor", "rationale": "Only the CLI path."})
+
+    def test_a_revision_keeps_a_reason_only_when_it_is_one_of_the_five(self):
+        rev = {"severity": "major", "rationale": "Any user who reruns the recipe meets it."}
+        verdicts = self.parse([self.verdict("cand-001", revision={**rev, "reason": "ordinary use"}),
+                               self.verdict("cand-002", "unresolved")])
+        self.assertEqual(verdicts[0].revision, {**rev, "reason": "ordinary use"})
+        # A label the schema does not allow costs the verdict nothing: the dispatch does not
+        # enforce the schema, and refusing would make the finding unresolved over a label.
+        for bad in (None, 3, "normal use"):
+            with self.subTest(reason=bad):
+                verdicts = self.parse([self.verdict("cand-001", revision={**rev, "reason": bad}),
+                                       self.verdict("cand-002", "unresolved")])
+                self.assertEqual(verdicts[0].status, "confirmed_by_reading")
+                self.assertEqual(verdicts[0].revision, rev)
 
     def test_an_established_verdict_names_the_test_that_should_be_red_first(self):
         # The one field that turns a finding two models agreed on by reading
@@ -11139,6 +11153,21 @@ class EveryQualifierIsCarriedAsItsOwnField(_FindingsCase):
         self.assertEqual(record["severity_final"], record["severity_proposed"])
         self.assertIsNone(record["revision"])
         self.assertNotIn("Severity revised", self.defect_block(self.text(), "D1"))
+
+    def test_a_revision_that_keeps_the_proposed_level_prints_no_revised_line(self):
+        self.run_all()
+        record = self.records()["cand-003"]
+        kept = {"severity": record["severity_proposed"], "rationale": "A user meets it.",
+                "reason": "ordinary use"}
+        text = self.rerender(self._mutating("cand-003", "revision", kept))
+        self.assertNotIn(f"Severity revised to {kept['severity']} from {kept['severity']}", text)
+        self.assertIn(f"Severity revised to {record['severity_final']} from "
+                      f"{record['severity_proposed']}: ", self.text())
+
+    def _mutating(self, cid, field, value):
+        def mutate(doc):
+            next(r for r in doc["candidates"] if r["id"] == cid)[field] = value
+        return mutate
 
 
 class AClusterShowsItsAggregateWithoutHidingAMember(_FindingsCase):

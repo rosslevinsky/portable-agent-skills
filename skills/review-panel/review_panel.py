@@ -4698,7 +4698,13 @@ RUN_KIND_KEY = "run_kind"
 # grep is attached to five defects there is no single connection to find.
 EVIDENCE_KEYS = ("argv", "cwd", "exit_status", "output", "truncated", RUN_KIND_KEY, "shows")
 EVIDENCE_REQUIRED = ("argv", "cwd", "exit_status", "output", "truncated", "shows")
-REVISION_KEYS = ("severity", "rationale")
+REVISION_KEYS = ("severity", "rationale", "reason")
+# ``reason`` is known but not required, and a value outside these is dropped rather than
+# refused: the default dispatch does not enforce the reply schema, so refusing would make
+# the finding unresolved over a label, and a run made before the field existed has none.
+REVISION_REQUIRED = ("severity", "rationale")
+SEVERITY_REASONS = ("ordinary use", "outside attacker", "unusual setup", "odd timing",
+                    "does not apply")
 PROBE_ANSWERS = ("yes", "no", "unknown")
 PROBE_RESULT_KEYS = ("build", "tests", "summary", "conventions")
 # ``conventions`` is not among them: a probe planned before the key existed still parses.
@@ -5869,11 +5875,14 @@ def _parse_revision(raw: object, field: str) -> dict | None:
         return None
     if not isinstance(raw, dict):
         raise ResultError(f"field '{field}' must be an object or null (found {type(raw).__name__})")
-    _check_keys(raw, field, frozenset(REVISION_KEYS), REVISION_KEYS, ResultError)
-    return {
+    _check_keys(raw, field, frozenset(REVISION_KEYS), REVISION_REQUIRED, ResultError)
+    revision = {
         "severity": _one_of(raw["severity"], f"{field}.severity", SEVERITIES),
         "rationale": _text(raw["rationale"], f"{field}.rationale"),
     }
+    if raw.get("reason") in SEVERITY_REASONS:
+        revision["reason"] = raw["reason"]
+    return revision
 
 
 # A verdict's nullable fields, and the status under which `null` is the value the
@@ -14361,7 +14370,10 @@ def _render_member(record: dict, moved: bool = False, verification: bool = True,
         # instead, and stacks two reports' settling reasons with nothing saying whose is
         # whose.
         indent, lead = "    - ", ""
-        if record["revision"] is not None:
+        # A revision that keeps the proposed level only records the verifier's reason,
+        # which findings.json holds; "revised to major from major" would be noise.
+        if (record["revision"] is not None
+                and record["revision"]["severity"] != record["severity_proposed"]):
             checks += _item(f"{indent}{lead}Severity revised to {record['revision']['severity']} "
                             f"from {record['severity_proposed']}: ",
                             record["revision"]["rationale"])
@@ -16885,7 +16897,8 @@ def _executability(record: dict) -> list[str]:
         out = [f"- **Untrusted mode: this run executed no code from the reviewed tree.** "
                f"Every worker was a Claude session that could only read and search files, "
                f"or a Codex session told to run nothing, whose sandbox let any command read "
-               f"the tree alone, write nothing and reach no network. Not run: "
+               f"only the tree, basic system files and Codex's own program, write nothing "
+               f"and reach no network. Not run: "
                f"the capability probe, so whether this tree builds and whether its tests "
                f"run is unknown; {_plural(proposed, 'reproduction')} the readers proposed; "
                f"any failing test. Every verdict below is a reading, and nothing here "

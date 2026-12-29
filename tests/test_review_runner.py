@@ -3173,7 +3173,8 @@ class TheStatusLineKeepsItsShapeUnlessAsked(unittest.TestCase):
             detail = self._ok_run(d, "--status-detail")
             self.assertEqual(set(detail),
                              self.HISTORICAL | {"terminal_detail",
-                                                "terminal_detail_source"})
+                                                "terminal_detail_source", "usage"})
+            self.assertIsNone(detail["usage"], "an event with no usage reported some")
         with tempfile.TemporaryDirectory() as d:
             capped = self._ok_run(d, "--max-capture-bytes", "100000")
             self.assertEqual(set(capped), self.HISTORICAL | {"capture_truncated"})
@@ -3187,6 +3188,55 @@ class TheStatusLineKeepsItsShapeUnlessAsked(unittest.TestCase):
                         "--max-capture-bytes", "0", "--", PY, "-c", "pass")
             self.assertEqual(line["status"], "error")
             self.assertIn("--max-capture-bytes", line["reason"])
+
+
+class TheTokensAReviewUsed(unittest.TestCase):
+    """`usage` on the status line: one meaning for both runtimes, and never a guess."""
+
+    CLAUDE = {"type": "result", "subtype": "success", "is_error": False, "result": "x",
+              "total_cost_usd": 0.5,
+              "usage": {"input_tokens": 12, "cache_creation_input_tokens": 900,
+                        "cache_read_input_tokens": 2000, "output_tokens": 70}}
+    CODEX = {"type": "turn.completed",
+             "usage": {"input_tokens": 3000, "cached_input_tokens": 2000,
+                       "cache_write_input_tokens": 0, "output_tokens": 70}}
+
+    def test_input_means_every_input_token_on_both_runtimes(self):
+        self.assertEqual(review_runner._usage(self.CLAUDE),
+                         {"input_tokens": 2912, "cached_input_tokens": 2000,
+                          "output_tokens": 70, "cost_usd": 0.5})
+        self.assertEqual(review_runner._usage(self.CODEX),
+                         {"input_tokens": 3000, "cached_input_tokens": 2000,
+                          "output_tokens": 70, "cost_usd": None})
+
+    def test_a_backend_reports_tokens_and_no_cost(self):
+        usage = review_runner._usage(self.CLAUDE, priced=False)
+        self.assertEqual(usage["input_tokens"], 2912)
+        self.assertIsNone(usage["cost_usd"])
+
+    def test_what_cannot_be_read_is_null_rather_than_zero(self):
+        for event in (None, {}, {"type": "result"}, {"type": "result", "usage": []},
+                      {"type": "turn.completed", "usage": {"input_tokens": 5}},
+                      {"type": "turn.completed",
+                       "usage": {"input_tokens": True, "output_tokens": 1}},
+                      {"type": "turn.completed",
+                       "usage": {"input_tokens": -1, "output_tokens": 1}}):
+            with self.subTest(event=event):
+                self.assertIsNone(review_runner._usage(event))
+        for cost in (float("nan"), float("inf"), -1, "0.5", True):
+            with self.subTest(cost=cost):
+                self.assertIsNone(
+                    review_runner._usage({**self.CLAUDE, "total_cost_usd": cost})["cost_usd"])
+
+    def test_it_reaches_the_status_line(self):
+        with tempfile.TemporaryDirectory() as d:
+            child = _child_printing(_transcript_event("a review"), json.dumps(self.CODEX))
+            line = _run("--idle", "10", "--deadline", "20",
+                        "--findings", str(Path(d) / "findings.txt"),
+                        "--result-mode", "stream-transcript", "--status-detail",
+                        "--", PY, "-c", child)
+            self.assertEqual(line["status"], "ok", line)
+            self.assertEqual(line["usage"], review_runner._usage(self.CODEX))
 
 
 class TheTerminalEventsOwnErrorText(unittest.TestCase):
@@ -5417,6 +5467,101 @@ class UntrustedModeAdmitsAConfinedCodex(unittest.TestCase):
                        "-s", "read-only", "--", "x")
         self.assertEqual(refused["status"], "error")
 
+
+
+class OnLinuxAConfinedCodexMayReadItsOwnProgram(unittest.TestCase):
+    """Codex's Linux sandbox starts Codex's own program again inside the profile, which
+    hides the home directory where nvm and npm install it. The supervisor finds that one
+    file from the program it launches and grants it; the caller still names no second path."""
+
+    TABLE = "permissions.frozen.filesystem={':minimal'='read', '/r/tree'='read'}"
+
+    def setUp(self):
+        self.tmp = Path(os.path.realpath(tempfile.mkdtemp(prefix="rr-codex-home-")))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        patched = unittest.mock.patch.object(review_runner.host_platform, "machine",
+                                    return_value="x86_64")
+        patched.start()
+        self.addCleanup(patched.stop)
+
+    def install(self, top="home", package_in="codex/node_modules"):
+        modules = self.tmp / top / "node_modules"
+        root = modules / "@openai" / "codex"
+        holder = modules if package_in == "beside" else root / "node_modules"
+        package = holder / "@openai" / "codex-linux-x64"
+        native = package / "vendor" / "x86_64-unknown-linux-musl" / "bin" / "codex"
+        for folder in (root / "bin", native.parent):
+            folder.mkdir(parents=True)
+        (root / "package.json").write_text('{"name": "@openai/codex"}', encoding="utf-8")
+        (package / "package.json").write_text("{}", encoding="utf-8")
+        native.write_bytes(b"\x7fELF and the rest")
+        launcher = root / "bin" / "codex.js"
+        launcher.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+        return str(launcher), str(native)
+
+    def grant(self, exe, platform="linux"):
+        return review_runner.confined_codex_grant(str(exe), platform)
+
+    def test_the_program_is_found_from_the_launcher_and_from_itself(self):
+        launcher, native = self.install()
+        self.assertEqual(self.grant(launcher), native)
+        self.assertEqual(self.grant(native), native)
+        launcher, native = self.install(top="hoisted", package_in="beside")
+        self.assertEqual(self.grant(launcher), native)
+
+    def test_the_launch_adds_that_file_and_nothing_else(self):
+        launcher, native = self.install()
+        argv = [launcher, "exec", "-c", self.TABLE, "-C", "/r/tree", "--", self.TABLE]
+        launched = review_runner.confined_codex_launch_argv(argv, platform="linux")
+        self.assertEqual(launched[3], self.TABLE[:-1] + f", '{native}'='read'}}")
+        self.assertEqual(launched[-1], self.TABLE, "the prompt was rewritten")
+
+    def test_what_is_not_codexs_own_program_is_not_granted(self):
+        launcher, native = self.install()
+        other = self.tmp / "codex"
+        other.write_text("#!/bin/sh\n", encoding="utf-8")
+        self.assertIsNone(self.grant(other), "a wrapper script")
+        for platform in ("darwin", "win32"):
+            self.assertIsNone(self.grant(launcher, platform))
+        Path(native).write_text("#!/bin/sh\n", encoding="utf-8")
+        self.assertIsNone(self.grant(launcher), "a package with no program in it")
+        named, _ = self.install(top="other")
+        (Path(named).parents[1] / "package.json").write_text('{"name": "x"}', encoding="utf-8")
+        self.assertIsNone(self.grant(named), "another package's codex.js")
+
+    def test_a_path_the_profile_cannot_spell_is_not_granted(self):
+        for top in ("it's", "a[b]"):
+            with self.subTest(top):
+                self.assertIsNone(self.grant(self.install(top=top)[0]))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the grant is for Linux alone")
+    def test_the_supervisor_launches_with_the_file_granted(self):
+        # Started by its bare name: the program must be found on PATH before it is granted.
+        launcher, native = self.install()
+        Path(launcher).write_text(_fake_codex(self.tmp).read_text(encoding="utf-8"),
+                                  encoding="utf-8")
+        Path(launcher).chmod(0o755)
+        linked = self.tmp / "bin" / "codex"
+        linked.parent.mkdir()
+        linked.symlink_to(launcher)
+        tree = self.tmp / "tree"
+        tree.mkdir()
+        path = os.pathsep.join([str(linked.parent), os.environ.get("PATH", "")])
+        with unittest.mock.patch.dict(os.environ, {"PATH": path}):
+            res = _run("--idle", "30", "--deadline", "60", "--untrusted", "--cwd", str(tree),
+                       "--findings", str(self.tmp / "findings.txt"),
+                       "--result-mode", "stream-transcript", "--",
+                       *_confined_codex_argv(frozen=str(tree)))
+        self.assertEqual(res["status"], "ok", res)
+        argv = json.loads((self.tmp / "codex-argv.json").read_text(encoding="utf-8"))
+        table = next(part for part in argv if part.startswith("permissions.frozen.filesystem="))
+        self.assertEqual(set(re.findall(r"'([^']+)'='read'", table)),
+                         {":minimal", str(tree), native})
+
+    def test_the_grant_command_answers_without_launching(self):
+        self.assertEqual(_run("--confined-grant", str(self.tmp / "absent")),
+                         {"status": "ok", "grant": None})
+        self.assertEqual(_run("--confined-grant", "codex")["status"], "error")
 
 
 class OnMacOSTheConfinedCodexLaunchDeniesTheSharedFolders(unittest.TestCase):

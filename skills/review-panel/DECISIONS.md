@@ -948,7 +948,8 @@ guarantee, and a second product doubles what has to be right.
 the model that raised it, and rule 3 is kept in form only. Codex's permission profile holds
 its shell to reading the minimal system paths and one directory, with no write and no
 network, and the operating system enforces it: bubblewrap on Linux, Seatbelt on macOS.
-So Codex can read the tree, and any command it runs can read nothing else, write nothing
+So Codex can read the tree, and any command it runs can read nothing else of the user's
+but, on Linux, Codex's own program file, which the supervisor grants, write nothing
 and reach no network. It is still told to run nothing. Seven choices follow:
 
 - The supervisor admits one spelling: `codex exec` with the user's config and rules
@@ -963,7 +964,9 @@ and reach no network. It is still told to run nothing. Seven choices follow:
   never starts. The payload sits outside, so it goes on stdin.
 - Before planning, the driver asks Codex's own sandbox, with the lane's profile, to read a
   file it is granted and to fail to read the file beside it, write, or connect. Where it
-  cannot, the lane runs the Claude lane's command: a run with one model is weaker, a run
+  cannot, the run stops, and `--accept-one-model` lets the lane run the Claude lane's
+  command: a run with one model is weaker, so the operator chooses it rather than finding
+  one line about it afterwards; a run
   with an unconfined Codex is not a review of untrusted code. The reason goes to stdout,
   the progress log, `dispatch.json` and the report, and the rung derived from two Claude
   lanes says one model.
@@ -989,11 +992,39 @@ and reach no network. It is still told to run nothing. Seven choices follow:
   without testing confinement at all. The grant is the check's
   alone; a unit runs the profile as written.
 
-On Windows the check always fails, so the lane runs Claude. Codex there refuses a profile
+On Windows the check always fails, so a run with a Codex lane needs `--accept-one-model`
+and the lane runs Claude. Codex there refuses a profile
 that restricts reads unless its elevated sandbox runs, and the elevated sandbox refuses
 any profile that does not read the whole disk.
 
 **What would change it.** A Codex release that drops the profile, renames a feature the
-switches name (Codex refuses an unknown one, so the run falls back to Claude), or adds a
+switches name (Codex refuses an unknown one, so the check fails), or adds a
 way out the switches do not close. Each is a change to the supervisor's allow-list. A
 Windows sandbox that can hold reads to one directory would bring the lane to Windows.
+
+## A verifier names the real-use reason for every rating, and a bad one is dropped
+
+**Proposed.** Keep the verifier's rating as an exception: leave the reader's level unless
+it is wrong, and revise it with a rationale only then.
+
+**Declined.** With revision optional, a verifier can describe an ordinary user meeting the
+failure and leave the reader's `minor` rating unexamined. So every verdict that does not
+refute carries a revision, kept level included, with a `reason` from five: `ordinary use`,
+`outside attacker`, `unusual setup`, `odd timing`, `does not apply`. The brief ties each to
+its levels, and `findings.json` keeps the reason in the revision. Four choices follow:
+
+- A `reason` outside the five, or none, is dropped and the revision kept. The default
+  dispatch does not enforce the reply schema, so refusing would make the finding
+  `unresolved` over a label. A saved revision with no `reason` must stay readable.
+- The engine does not check the reason against the level. The verifier's revision
+  sets the final level, and `findings.json` records the level and the reason.
+- The report prints "Severity revised" only when the level changed. A kept level's reason
+  is in `findings.json`.
+- A user on an ordinary setup who follows the docs and quietly gets less than they promise
+  is `ordinary use`, even when the result is safe, and the verifier brief says so with an
+  example, because following the docs is easy to mistake for an `unusual setup` the user
+  made. The coverage brief leaves it out: a gap is an untested input, not a feature that
+  does less.
+
+**What would change it.** Verifiers giving a reason that disagrees with their level. That
+is the case for the report to flag the pair.

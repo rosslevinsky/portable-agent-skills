@@ -128,9 +128,10 @@
             "additionalProperties": false,
             "required": [
               "severity",
-              "rationale"
+              "rationale",
+              "reason"
             ],
-            "description": "A revised severity with its reason, or null to leave the auditor's severity as it stands. The report renders the revision beside the proposal; the engine never infers one. A `gap_refuted` verdict carries none.",
+            "description": "The severity you settle on and the real-use reason for it. Give one for every verdict that does not refute, even when the severity is unchanged; null only on a refuting verdict. The report shows a revision beside the proposal only when the severity changed; the engine never infers one.",
             "properties": {
               "severity": {
                 "type": "string",
@@ -144,7 +145,18 @@
               },
               "rationale": {
                 "type": "string",
-                "description": "Why the proposed level is wrong and this one is right."
+                "description": "Who meets the failure and how: the user, setup or timing the reason names."
+              },
+              "reason": {
+                "type": "string",
+                "enum": [
+                  "ordinary use",
+                  "outside attacker",
+                  "unusual setup",
+                  "odd timing",
+                  "does not apply"
+                ],
+                "description": "`ordinary use` (a user meets it doing what the tool supports) or `outside attacker` (someone without the user's own access can cause it): blocker or major. `unusual setup` (only an unusual setup the user made themselves) or `odd timing` (only a timing neither ordinary use nor such an attacker produces): minor. `does not apply` (no user-facing failure, such as style, or a gap whose untested input no user or attacker supplies): minor or nit."
               }
             }
           },
