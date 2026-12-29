@@ -43,7 +43,8 @@ directory for every spawn, every adjudication and every landing, beside whatever
 worker's supervisor streams to its own display log. Nothing on the correctness path reads
 either: the engine's stages read `result.json`, `error.txt` and `dispatch.json`, never the
 log. Tail it while the run goes, or ask `review_panel_run.py status <rundir>`, which takes
-no lock and writes nothing._
+no lock and writes nothing. It also totals the tokens the workers reported, by kind and lane,
+as a finished run does just before its last line._
 
 ## Overview
 
@@ -160,9 +161,12 @@ somebody changing them, and no step of a run sends you there.
    tree: no capability probe, no reproduction, and a job with `test_patches` on is refused.
    Each lane gives only a `read_only` command: a Claude session that can read and search
    and loads no connector, no project setting and no hook, or a Codex session its sandbox
-   holds to reading the directory it works in (`references/dispatch.md` spells both). The
-   supervisor refuses any other command at every launch. Where this machine cannot enforce
-   Codex's confinement, that lane runs Claude, and the run says why and credits one model.
+   holds to reading the directory it works in, system files and, on Linux, its own program
+   (`references/dispatch.md` spells both). The supervisor refuses any other command at every
+   launch. Where this machine cannot enforce
+   Codex's confinement, the run stops and says why. Ask the user before passing
+   `--accept-one-model`, here and on every resume, which runs Claude in that lane too and
+   credits one model.
    If Claude cannot be reached, the run pauses; nothing falls back to a command that can
    run code. The report and the fix brief say that nothing was run.
 

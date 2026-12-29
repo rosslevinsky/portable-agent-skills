@@ -8,6 +8,42 @@ Versions use [Calendar Versioning](https://calver.org/) in the form
 A MICRO bump in the same month indicates a follow-up release; a new month
 starts from `.0` again.
 
+## [2026.12.5] - 2026-12-29
+
+### Changed
+
+- **review-panel `--untrusted` stops when it would lose its second model.** Where the machine
+  cannot hold Codex to its sandbox, the run used to carry on with Claude in both lanes after
+  one line of output. It now stops before planning and says why. Pass `--accept-one-model`, on
+  the run, every resume and `resynthesize`, to review with Claude alone where a Claude lane is
+  configured. On Windows, where Codex cannot be
+  held, a run with a Codex lane always needs it. An untrusted run left unfinished from the
+  previous release may refuse to resume on Linux, where Codex may now pass the check: finish
+  it before upgrading, or start a new run.
+- **review-panel's checking agents say why a finding gets its severity.** An agent that
+  confirms a finding is now asked who would meet the failure: an ordinary user, an outside
+  attacker, only an unusual setup, only unusual timing, or no user at all. It is told to set
+  the severity from that answer, so that a failure ordinary use reaches is not rated `minor`.
+  `findings.json` keeps the reason it gives.
+- **review-panel says how many tokens its agents used.** The end of a run, and `status` while
+  it goes, total them by kind of agent and lane. The totals leave out agents still running and
+  the short checks that each lane can launch. Claude's cost is shown when it runs on its own
+  sign-in; Codex reports none, and none is shown for an agent on a backend.
+- **A repeat diff-review can check the first one's findings.** Given the earlier findings and
+  what became of each, the reviewer checks the fixes and raises a declined finding again only
+  with new evidence. plan-run passes them when it reviews a phase again. In a new
+  conversation, paste them in yourself.
+
+### Fixed
+
+- **`--untrusted` works on Linux with Codex installed under your home folder**, where nvm and
+  npm put it. Codex's sandbox could not find Codex's own program there, so review-panel lost
+  its second model and diff-review its different-model reviewer. The sandbox may now read
+  that one program file, and still nothing else in your home folder.
+- **review-panel's `pr-job --execution` no longer quietly does nothing.** The job `pr-job`
+  writes is untrusted unless you pass `--trusted`, and an untrusted job runs no code, so
+  `--execution` alone wrote a job that ignored it. It is now refused with that reason.
+
 ## [2026.12.4] - 2026-12-15
 
 ### Fixed
@@ -1283,6 +1319,7 @@ release](README.md#installing-a-previous-release) to return to it.
 
 Initial release.
 
+[2026.12.5]: https://github.com/rosslevinsky/portable-agent-skills/releases/tag/v2026.12.5
 [2026.12.4]: https://github.com/rosslevinsky/portable-agent-skills/releases/tag/v2026.12.4
 [2026.12.3]: https://github.com/rosslevinsky/portable-agent-skills/releases/tag/v2026.12.3
 [2026.12.2]: https://github.com/rosslevinsky/portable-agent-skills/releases/tag/v2026.12.2

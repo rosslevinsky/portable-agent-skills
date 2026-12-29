@@ -242,7 +242,8 @@ areas to read, and write-capable verifiers and the merge rounds add most of the 
 time. Each default has a flag to undo it:
 `--assign-callers`, `--execution`, `--grouping model`, and `--coverage`, which leaves the
 key out so the engine decides from the tree as for any job: a change with no test in scope
-still gets no auditor. `--problem-extra <file>` appends text, such as the change's own
+still gets no auditor. `--execution` is refused without `--trusted`, because an untrusted
+job runs no code (below). `--problem-extra <file>` appends text, such as the change's own
 description.
 
 The job also writes `untrusted: true`, because the change under review is usually someone

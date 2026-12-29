@@ -94,9 +94,10 @@ command-line program, or your own on a backend running another model, under a sm
 supervisor. Two
 models are involved, one that wrote the code and one that reads it, but only one model
 reviews. No stage tries to disprove the findings; the nearest thing is asking the finder to
-run the confirming test and say which findings it confirmed. It degrades in steps: with no
-different model available you get a separate reviewer of the same model, and if no separate reviewer can be
-started at all, the review happens in the authoring context and is reported as having done
+run the confirming test and say which findings it confirmed. A repeat review of the same
+change can also be given the earlier findings and what became of each, so it checks the fixes.
+It degrades in steps: with no different model available you get a separate reviewer of the
+same model, and if no separate reviewer can be started at all, the review happens in the authoring context and is reported as having done
 so.
 
 **`/security-review-codebase` uses one model throughout.** This is the row most often

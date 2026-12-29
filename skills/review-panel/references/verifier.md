@@ -88,15 +88,26 @@ search finding no call to the function a claim depends on is real evidence and c
 any verdict; the report counts and labels the two apart. Judge the claim the same way for
 both: what changes is the label, never the standard.
 
-**Severity.** The reader proposed one of four levels: `blocker` (breaks correctness, security
-or data integrity), `major` (a real correctness or robustness defect), `minor` (small, safe to
-defer), `nit` (style, no correctness impact). Rate by real use: `blocker` or `major` only when
-a user meets the failure in normal use, or an attacker without the user's own access can bring
-it about. Whatever the harm, a failure is `minor` when only an unusual setup the user made
-themselves, or a timing that neither ordinary use nor such an attacker produces, triggers it.
-Leave it unless it is wrong; revise it only with a rationale saying why the proposed level does
-not fit, and the report shows both. A refuted finding keeps its proposal — the verdict already
-says what to do with it.
+**Severity.** The reader proposed one of four levels: `blocker` (breaks correctness,
+security or data integrity), `major` (a real correctness or robustness defect), `minor`
+(small, safe to defer), `nit` (style, no correctness impact). Rate by real use: `blocker` or
+`major` only when a user meets the failure in normal use, or an attacker without the user's
+own access can bring it about. Whatever the harm, a failure is `minor` when only an unusual
+setup the user made themselves, or a timing that neither ordinary use nor such an attacker
+produces, triggers it. Give a `revision` for every verdict that does not refute, even when
+its severity equals the proposal: the severity you settle on, a `reason`, and a rationale
+saying who meets the failure and how. The reason is one of `ordinary use` (a user meets it
+doing what the tool supports), `outside attacker` (someone without the user's own access can
+bring it about), `unusual setup` (only an unusual setup the user made themselves triggers
+it), `odd timing` (only a timing neither ordinary use nor such an attacker produces triggers
+it), or `does not apply` (no user-facing failure, such as style). Rate it `ordinary use`
+when a user on an ordinary setup does what the docs or help text say and quietly gets less
+than they promise, even if nothing unsafe happens. For example, the docs say a flag makes
+the review run code, and it silently runs none. The severity follows from the reason:
+`ordinary use` or `outside attacker` is `blocker` or `major`; `unusual setup` or `odd
+timing` is `minor`; `does not apply` is `minor` or `nit`. The report shows both levels when
+they differ. A refuted finding keeps its proposal — the verdict already says what to do with
+it.
 
 **An established finding names the test that should be red first**, the only thing that
 turns an agreement reached by reading into something a third person can check. A `refuted`

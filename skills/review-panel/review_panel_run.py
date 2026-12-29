@@ -1424,6 +1424,28 @@ def _grant_interpreter(argv: list[str], profile: str, folders: Sequence[str]) ->
                                           if "'" not in folder])
 
 
+def _codex_program_grant(program: str, supervisor: Path) -> str | None:
+    """The file the supervisor will also let a confined launch of ``program`` read: Codex's
+    own program, or ``None``. Asked of the supervisor, so the check and every launch grant
+    the same one. No answer is no grant, and the check then decides."""
+    try:
+        done = subprocess.run([sys.executable, str(supervisor), "--confined-grant",
+                               os.path.abspath(program)], stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=60)
+        answer = json.loads(done.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return None
+    grant = answer.get("grant") if isinstance(answer, dict) else None
+    return grant if isinstance(grant, str) else None
+
+
+def _hidden_codex(err: str, python: str) -> str | None:
+    """The program bubblewrap could not find inside the sandbox, where that is Codex's own
+    rather than the check's interpreter."""
+    found = re.search(r"bwrap: execvp (.+): No such file or directory", err)
+    return found.group(1) if found and found.group(1) != python else None
+
+
 def _with_entries(argv: list[str], profile: str, entries: Sequence[str]) -> list[str]:
     """``argv`` with ``entries``, each ``'<path>'='<access>'``, added to the profile's
     filesystem table."""
@@ -1452,7 +1474,8 @@ def macos_denied_problem(directory: Path, platform: str | None = None) -> str | 
 
 
 def confinement_problem(lane: LaneSpec, *, timeout: float = _CONFINEMENT_TIMEOUT,
-                        platform: str | None = None) -> str | None:
+                        platform: str | None = None,
+                        supervisor: Path | None = None) -> str | None:
     """Why this platform does not enforce the lane's confined Codex, or ``None``.
 
     Asked of Codex's own sandbox with the lane's profile, before any unit runs: a directory
@@ -1486,6 +1509,9 @@ def confinement_problem(lane: LaneSpec, *, timeout: float = _CONFINEMENT_TIMEOUT
                                   _interpreter_folders(sys.executable, sys.base_prefix))
         if (platform or sys.platform) == "darwin":
             argv = _with_entries(argv, profile, [f"'{path}'='none'" for path in _MACOS_DENIED])
+        own = _codex_program_grant(program, supervisor or default_supervisor())
+        if own is not None:
+            argv = _with_entries(argv, profile, [f"'{own}'='read'"])
         shared_file, shared_writes = _shared_probe_paths(base)
         argv += ["--", python, "-I", str(script), str(inside_dir / "inside.txt"),
                  str(base / "outside.txt"), str(inside_dir / "written.txt"),
@@ -1503,6 +1529,12 @@ def confinement_problem(lane: LaneSpec, *, timeout: float = _CONFINEMENT_TIMEOUT
                 with contextlib.suppress(ValueError):
                     found = json.loads(line[len("CONFINEMENT "):])
         if not isinstance(found, dict):
+            hidden = _hidden_codex(err, python)
+            if hidden is not None:
+                return (f"Codex is installed where its own sandbox cannot see it, usually "
+                        f"under your home folder, and the supervisor could not tell which "
+                        f"file to open to it. To fix it, replace the program at the start of "
+                        f"the lane's read_only command with {hidden}")
             tail = (err.splitlines() or [f"exit {done.returncode}"])[-1][:300]
             return (f"Codex's sandbox did not run the check (exit {done.returncode}: {tail}); "
                     f"the check runs {python}, with read on its installation")
@@ -4240,6 +4272,14 @@ class Run:
         self._budget_written = time.monotonic()
 
     # -- small accessors ---------------------------------------------------- #
+    def say_usage(self) -> None:
+        """What the run's workers used, said before the line naming the report, which stays
+        last. A record that cannot be read costs these lines and never the finished run."""
+        lines: list[str] = []
+        _readable(lines, "the tokens used", lambda: _usage_lines(self))
+        for line in lines:
+            self.say(line)
+
     def say(self, line: str) -> None:
         self.out.write(line + "\n")
         with contextlib.suppress(Exception):
@@ -6239,6 +6279,7 @@ class Run:
         while True:
             marker = _marker(self.rundir)
             if marker == REPORTED_STAGE:
+                self.say_usage()
                 self.say(f"reported: {self.rundir / engine.REPORT_NAME}")
                 self.save_budget(force=True)
                 return EXIT_OK
@@ -6416,6 +6457,7 @@ class Run:
                     f"{REPORTED_STAGE!r}; synthesis generation {generation} is carried only "
                     f"on a reported run")
             if engine.publication_finished(self.rundir, generation):
+                self.say_usage()
                 self.say(f"published synthesis generation {generation}: "
                          f"{self.rundir / engine.REPORT_NAME}")
                 self.save_budget(force=True)
@@ -6822,6 +6864,59 @@ def _summary_lines(run: Run, units: Sequence[dict]) -> list[str]:
     return lines
 
 
+def _usage_figures(status: object) -> dict | None:
+    """The supervisor's ``usage`` record where its token counts can be added up."""
+    usage = status.get("usage") if isinstance(status, dict) else None
+    if not isinstance(usage, dict):
+        return None
+    if all(isinstance(usage.get(key), int) and not isinstance(usage.get(key), bool)
+           for key in ("input_tokens", "cached_input_tokens", "output_tokens")):
+        return usage
+    return None
+
+
+def _usage_lines(run: Run) -> list[str]:
+    """The tokens the run's workers reported, per kind and lane and in total.
+
+    Every attempt that ended is counted, a failed or retried one included, because each was
+    paid for. One that reported nothing — stopped at its deadline, or run by a supervisor
+    that kept no count — is counted beside the total, never as zero. The same holds for
+    cost: a lane whose CLI gives none says so, and the total names how many it covers."""
+    rows: dict[tuple[str, str], list[dict | None]] = {}
+    for unit in run.units():
+        for attempt in run.attempts(unit["id"]):
+            if _execution_ended(attempt):
+                rows.setdefault((str(unit.get("kind", "?")), str(unit.get("lane", "?"))),
+                                []).append(_usage_figures(attempt.status))
+    if not rows:
+        return []
+    attempts = [usage for found in rows.values() for usage in found]
+    if not any(attempts):
+        return [f"tokens used: not reported by any of {len(attempts)} attempt(s)"]
+
+    def line(label: str, found: Sequence[dict | None]) -> str:
+        known = [usage for usage in found if usage is not None]
+        silent = len(found) - len(known)
+        if not known:
+            return f"  {label}: not reported by any of {len(found)} attempt(s)"
+        total, cached, output = (sum(usage[key] for usage in known) for key in
+                                 ("input_tokens", "cached_input_tokens", "output_tokens"))
+        costs = [usage["cost_usd"] for usage in known
+                 if isinstance(usage.get("cost_usd"), (int, float))
+                 and not isinstance(usage["cost_usd"], bool)]
+        cost = ("no cost reported" if not costs
+                else f"${sum(costs):,.2f}" + ("" if len(costs) == len(known)
+                                              else f" for {len(costs)} of them"))
+        return (f"  {label}: {total:,} in ({cached:,} of them cached), {output:,} out, "
+                f"{len(known)} attempt(s), {cost}"
+                + (f"; {silent} more reported nothing" if silent else ""))
+
+    return (["tokens used, by kind and lane (cost is the worker CLI's own figure, which a "
+             "subscription may not bill):"]
+            + [line(f"{kind} {lane}", found) for (kind, lane), found in rows.items()]
+            + [line("total", attempts)])
+
+
 def _readable(lines: list[str], what: str, section: Callable[[], list[str]]) -> None:
     """Append one section of `status`, or one line saying ``what`` could not be read.
 
@@ -6927,6 +7022,7 @@ def status_report(run: Run) -> str:
         units = None
     if units is not None:
         lines += _summary_lines(run, units)
+        _readable(lines, "the tokens used", lambda: _usage_lines(run))
     _readable(lines, "the synthesis generations", lambda: _generation_lines(run))
     if units is not None:
         lines.append("units planned, by kind:")
@@ -6957,6 +7053,9 @@ def status_report(run: Run) -> str:
 # --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
+ACCEPT_ONE_MODEL = "--accept-one-model"
+
+
 def default_supervisor() -> Path:
     """``review_runner.py``, in the sibling skill directory the pack installs beside this
     one. Overridable, because a host may install the two elsewhere."""
@@ -6997,10 +7096,15 @@ def _dispatch_options(parser: argparse.ArgumentParser) -> None:
                              "Below it no write-capable unit is claimed; none is failed")
     parser.add_argument("--untrusted", action="store_true",
                         help="run no code from the reviewed tree: every worker is a Claude "
-                             "session that can only read and search, no capability probe, "
+                             "session that can only read and search or a Codex session its "
+                             "sandbox holds to reading, no capability probe, "
                              "no reproduction. Each lane gives a read_only command and no "
                              "write_capable one. Pinned when the run is planned, so every "
                              "resume must pass it too")
+    parser.add_argument(ACCEPT_ONE_MODEL, action="store_true",
+                        help="with --untrusted: carry on with Claude in both lanes where this "
+                             "machine cannot confine Codex. Without it such a run stops "
+                             "before it starts. Pass it to every resume too")
     parser.add_argument("--slots", type=int, default=None,
                         help="how many workers each lane runs at once, for this invocation, "
                              "in place of the adapter's `slots`. The right number is the "
@@ -7106,7 +7210,8 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--execution", action="store_true",
                     help="let workers run code: the capability probe and write-capable "
                          "verifiers; off by default in PR mode, so every verdict is a "
-                         "reading and verifiers run in parallel")
+                         "reading and verifiers run in parallel; refused without "
+                         "--trusted, because an untrusted job runs no code")
     pr.add_argument("--grouping", choices=engine.GROUPING_MODES, default=engine.GROUPING_CODE,
                     help="how candidates become sites: code (default in PR mode) merges "
                          "only exact duplicates and runs no merge round; model runs the "
@@ -7581,6 +7686,10 @@ def write_pr_job(root: Path, base: str, head: str, out: Path, *,
 def _command_pr_job(args: argparse.Namespace) -> int:
     if args.max_callers < 0:
         raise DriverError("--max-callers cannot be negative")
+    # An untrusted job runs no code whatever its execution key says, so the flag alone
+    # would write a job that quietly ignores it.
+    if args.execution and not args.trusted:
+        raise DriverError("--execution needs --trusted: an untrusted job runs no code")
     extra = ""
     if args.problem_extra:
         try:
@@ -7668,7 +7777,9 @@ def _dispatch_setup(args: argparse.Namespace) -> tuple[dict[str, LaneSpec], Path
     if untrusted:
         placed = macos_denied_problem(Path(args.rundir).absolute()) \
             if getattr(args, "rundir", None) else None
-        lanes = confine_or_fall_back(lanes, **({"probe": lambda lane: placed} if placed else {}))
+        lanes = confine_or_fall_back(
+            lanes, lambda lane: placed or confinement_problem(lane, supervisor=supervisor))
+        refuse_an_unaccepted_fallback(lanes, args.accept_one_model)
         refuse_untrusted_commands_the_supervisor_would(lanes, supervisor)
     if args.max_capture_bytes <= 0:
         raise DriverError("--max-capture-bytes must be a positive number of bytes; a cap "
@@ -7841,15 +7952,33 @@ def _command_resynthesize(args: argparse.Namespace, rundir: Path, lock: RunLock)
                                 generation_budget_name(generation)), args, generation)
 
 
+def fallback_line(lane: str, spec: LaneSpec) -> str:
+    return (f"lane {lane}: the confined Codex cannot be enforced here ({spec.fallback}); "
+            f"the lane runs the Claude lane's read-only command instead, so both lanes "
+            f"are Claude and the review has one model, not two")
+
+
+def refuse_an_unaccepted_fallback(lanes: dict[str, LaneSpec], accepted: bool) -> None:
+    """Stop, before anything is planned, a run that lost its second model, unless the
+    operator said one model will do. A line of output is easy to miss, and a run planned
+    with the fallback cannot take the second model back."""
+    lost = [(lane, spec) for lane, spec in sorted(lanes.items()) if spec.fallback]
+    if lost and not accepted:
+        why = "\n".join(f"  lane {lane}: {spec.fallback}" for lane, spec in lost)
+        raise DriverError(
+            f"this run would lose its second model: the confined Codex cannot be enforced "
+            f"here, so both lanes would run Claude.\n{why}\n"
+            f"Fix that and run this again, or pass {ACCEPT_ONE_MODEL} to review with Claude "
+            f"alone. Nothing was started")
+
+
 def say_fallbacks(rundir: Path, lanes: dict[str, LaneSpec]) -> None:
     """Say, on stdout and in the progress log, which lane runs Claude in place of a confined
     Codex, and why. ``dispatch.json`` records the same, and the report renders it."""
     for lane, spec in sorted(lanes.items()):
         if not spec.fallback:
             continue
-        line = (f"lane {lane}: the confined Codex cannot be enforced here ({spec.fallback}); "
-                f"the lane runs the Claude lane's read-only command instead, so both lanes "
-                f"are Claude and the review has one model, not two")
+        line = fallback_line(lane, spec)
         sys.stdout.write(line + "\n")
         _progress(rundir, line)
     sys.stdout.flush()
@@ -8041,6 +8170,9 @@ def _preview(rundir: Path, lanes: dict[str, LaneSpec]) -> str:
                      f"(writers: 1{stated}), whatever the slots say: they build and run the "
                      f"tree, and separate copies still share ports, caches and credentials.")
     lines.append("")
+    # Again here, since the first saying scrolls away behind the rest of the preview.
+    lines += [f"WARNING: {fallback_line(lane, spec)}"
+              for lane, spec in sorted(lanes.items()) if spec.fallback]
     lines.append("Nothing was dispatched: pass --go to run it.")
     return "\n".join(lines) + "\n"
 

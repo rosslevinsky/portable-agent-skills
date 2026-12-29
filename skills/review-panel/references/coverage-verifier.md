@@ -68,9 +68,17 @@ running it. In `shows`, say in one sentence what the run establishes — "Shows 
 the payload constructs an empty batch" — because the command never says why you ran it.
 
 **Severity.** The auditor proposed one of four levels: `blocker`, `major`, `minor`, `nit`.
-Leave it unless it is wrong; revise it only with a rationale saying why the proposed level
-does not fit, and the report shows both. A refuted gap keeps its proposal — the verdict
-already says what to do with it.
+Give a `revision` for every verdict that does not refute, even when its severity equals the
+proposal: the severity you settle on, a `reason`, and a rationale saying who would supply
+the untested input and how. The reason is one of `ordinary use` (a user meets it doing what
+the tool supports), `outside attacker` (someone without the user's own access can bring it
+about), `unusual setup` (only an unusual setup the user made themselves triggers it), `odd
+timing` (only a timing neither ordinary use nor such an attacker produces triggers it), or
+`does not apply` (no user-facing failure, such as style, or a gap whose untested input no
+user or attacker supplies). The severity follows from the reason: `ordinary use` or `outside
+attacker` is `blocker` or `major`; `unusual setup` or `odd timing` is `minor`; `does not
+apply` is `minor` or `nit`. The report shows both levels when they differ. A refuted gap
+keeps its proposal — the verdict already says what to do with it.
 
 Every candidate gets a verdict. Silence is not `unresolved`: a batch answered short is
 invalid as a whole, and the engine then reports every candidate in it unresolved —
